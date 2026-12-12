@@ -1,0 +1,134 @@
+name: llama.cpp with NCCL, ready to run
+
+# llama.cpp's own Linux CUDA archives are built with -DGGML_CUDA_NCCL=OFF, so two or three cards in a tensor split
+# (-sm tensor) fall back to llama.cpp's internal all-reduce: on an RTX 3060 + GTX 1070 Ti, prompts 260 tokens/s against
+# 381 with NCCL. This builds the same archives with NCCL, the way llama.cpp's release job builds its own (NVIDIA's
+# devel image, the broad default set of card generations, $ORIGIN rpath), at the llama.cpp commit the patches are
+# tested on (ggml-org/llama.cpp/BASE): llama.cpp as it is, and with every patch here. Each archive carries what it
+# needs besides the driver: NCCL, the CUDA runtime and cuBLAS. A run makes the archives as artifacts; a GitHub release
+# only when started by hand with "release" set.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Publish the archives as a GitHub release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: cuda ${{ matrix.label }}, ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # CUDA 12 still builds for GTX 10 cards and the Tesla V100; CUDA 13 dropped them
+          - { cuda: '12.8.2', label: '12.8', defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3', variant: 'llama.cpp' }
+          - { cuda: '12.8.2', label: '12.8', defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3', variant: 'patched' }
+          - { cuda: '13.5.0', label: '13.5', defines: '', variant: 'llama.cpp' }
+          - { cuda: '13.5.0', label: '13.5', defines: '', variant: 'patched' }
+    outputs:
+      llama: ${{ steps.src.outputs.llama }}
+    steps:
+      - name: Dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libssl-dev ca-certificates
+          # NCCL comes with NVIDIA's devel image; install it from NVIDIA's repository if this one lacks it
+          ls /usr/lib/x86_64-linux-gnu/libnccl.so.2 /usr/include/nccl.h 2>/dev/null ||
+            apt-get install -y --no-install-recommends libnccl2 libnccl-dev
+          ls -la /usr/lib/x86_64-linux-gnu/libnccl.so.2*
+          grep -m1 'define NCCL_VERSION_CODE' /usr/include/nccl.h
+
+      - uses: actions/checkout@v6
+        with:
+          path: patches
+
+      - name: llama.cpp at the tested commit
+        id: src
+        run: |
+          git config --global --add safe.directory '*'
+          base=$(cat patches/ggml-org/llama.cpp/BASE)
+          git clone -q --filter=blob:none https://github.com/ggml-org/llama.cpp llama.cpp
+          git -C llama.cpp checkout -q "$base"
+          echo "llama=$(git -C llama.cpp rev-parse --short=9 HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "${{ matrix.variant }}" = patched ]; then
+            GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost patches/ggml-org/llama.cpp/apply.sh -C llama.cpp --all
+          fi
+
+      # As llama.cpp's release job (release.yml, ubuntu-cuda), with NCCL on; a build without NCCL found fails here
+      - name: Build
+        run: |
+          cd llama.cpp
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            ${{ matrix.defines }} 2>&1 | tee cmake.log
+          grep -q 'Found NCCL' cmake.log || { echo "NCCL was not found: refusing to build without it"; exit 1; }
+          cmake --build build --config Release -j $(nproc)
+
+      - name: Pack
+        id: pack
+        run: |
+          major="${{ matrix.label }}"; major="${major%%.*}"
+          suffix=$([ "${{ matrix.variant }}" = patched ] && echo "-patched" || true)
+          name="llama.cpp-${{ steps.src.outputs.llama }}${suffix}-nccl-ubuntu-cuda-${{ matrix.label }}-x64"
+          cd llama.cpp/build/bin
+          ldd libggml-cuda.so | grep -q 'libnccl.so.2' || { echo "libggml-cuda.so does not use NCCL"; exit 1; }
+          cp -L /usr/lib/x86_64-linux-gnu/libnccl.so.2 .
+          cp -L /usr/local/cuda/lib64/libcudart.so.${major} /usr/local/cuda/lib64/libcublas.so.${major} \
+                /usr/local/cuda/lib64/libcublasLt.so.${major} .
+          cp ../../LICENSE LICENSE-llama.cpp
+          cp /usr/share/doc/libnccl2/copyright LICENSE-NCCL 2>/dev/null || true
+          {
+            echo "llama.cpp ${{ steps.src.outputs.llama }} (ggml-org/llama.cpp)$([ -n "$suffix" ] && echo ", with every patch of github.com/Cinderella-Man/patches/tree/main/ggml-org/llama.cpp")"
+            echo "built with NCCL $(grep -m1 'define NCCL_VERSION_CODE' /usr/include/nccl.h | awk '{print $3}') and CUDA ${{ matrix.cuda }} (nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu24.04)"
+            echo "carries libnccl.so.2, libcudart, libcublas and libcublasLt: needs only NVIDIA's driver"
+          } > BUILD-INFO
+          cd ../..
+          tar -czf "../$name.tar.gz" --transform "s,^build/bin,$name," build/bin
+          ls -la "../$name.tar.gz"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.pack.outputs.name }}
+          path: ${{ steps.pack.outputs.name }}.tar.gz
+          retention-days: 14
+
+  release:
+    needs: build
+    if: inputs.release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          LLAMA: ${{ needs.build.outputs.llama }}
+        run: |
+          tag="llama.cpp-$LLAMA-nccl"
+          gh release create "$tag" dist/*.tar.gz --target "$GITHUB_SHA" --title "llama.cpp $LLAMA with NCCL, ready to run" \
+            --notes "llama.cpp $LLAMA (ggml-org/llama.cpp) built with NCCL for Linux x64, CUDA 12.8 (also GTX 10 and Tesla V100) and 13.5; each archive also with every patch of ggml-org/llama.cpp here. Each carries NCCL, the CUDA runtime and cuBLAS: unpack and run with NVIDIA's driver. How to use it: ggml-org/llama.cpp/NCCL.md."
