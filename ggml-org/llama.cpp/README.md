@@ -10,6 +10,9 @@ card that speeds up generation without slowing prompts.
 
 **What you need first:** `git`, `bash`, and a llama.cpp clone (`git clone https://github.com/ggml-org/llama.cpp`).
 
+**No build at all:** [llama.cpp with NCCL, ready to run](NCCL.md): Linux downloads for two or three NVIDIA cards,
+plain or with every patch here. llama.cpp's own Linux downloads leave NCCL out.
+
 Each patch is a small change to llama.cpp, kept as plain `git` patch files. You pick the ones you want and apply them
 to the llama.cpp you have. Then you build llama.cpp as usual. A check runs every day against llama.cpp's newest code:
 the badge above is green when every patch still applies, builds, and passes llama.cpp's own tests.
