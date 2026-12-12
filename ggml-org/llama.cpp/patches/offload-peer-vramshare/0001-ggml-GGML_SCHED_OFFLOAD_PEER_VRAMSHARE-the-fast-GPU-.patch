@@ -30,14 +30,14 @@ Built for faster links (both cards behind a PCIe switch), where a layer's copy i
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- ggml/src/ggml-backend.cpp                | 255 ++++++++++++++++++++++-
- ggml/src/ggml-cuda/ggml-cuda.cu          | 208 ++++++++++++++++++
+ ggml/src/ggml-backend.cpp                | 253 ++++++++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu          | 208 +++++++++++++++++++
  ggml/src/ggml-vulkan/ggml-vulkan-types.h |   1 +
  ggml/src/ggml-vulkan/ggml-vulkan.cpp     |  49 ++++-
- 4 files changed, 505 insertions(+), 8 deletions(-)
+ 4 files changed, 504 insertions(+), 7 deletions(-)
 
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 1f0507c16..b583463da 100644
+index 9a4448e3a..5401e874c 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1267,6 +1267,19 @@ struct ggml_backend_sched {
@@ -290,7 +290,7 @@ index 1f0507c16..b583463da 100644
      // read before the previous split, wait for the copy only
      if (split == &sched->splits[sched->prefetch_split]) {
          for (int i = 0; i < sched->n_prefetched; i++) {
-@@ -2392,13 +2607,20 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -2392,14 +2607,21 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
      {
          static const bool peer_offload = getenv("GGML_SCHED_OFFLOAD_PEER") != nullptr &&
                                           getenv("GGML_SCHED_OFFLOAD_PEER_GENERIC_COPY") == nullptr;
@@ -298,14 +298,14 @@ index 1f0507c16..b583463da 100644
          if (peer_offload && sched->n_copies == 1 && input_buf != NULL &&
              ggml_backend_buffer_get_usage(input_buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ggml_backend_buffer_is_host(input_buf) &&
              ggml_backend_dev_type(ggml_backend_get_device(input_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU &&
--            ggml_backend_dev_type(ggml_backend_get_device(split_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU &&
--            !(split_backend->iface.cpy_tensor_async && split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) &&
+             ggml_backend_dev_type(ggml_backend_get_device(split_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+             ggml_backend_dev_backend_reg(ggml_backend_get_device(input_backend)) !=
+-                ggml_backend_dev_backend_reg(ggml_backend_get_device(split_backend)) &&
 -            ggml_backend_sched_peer_copy(sched, split_backend_id, input_backend, input, input_cpy)) {
 -            return false;
-+            ggml_backend_dev_type(ggml_backend_get_device(split_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-+            if (split_backend->iface.cpy_tensor_async && split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
-+                return false;
-+            }
++                ggml_backend_dev_backend_reg(ggml_backend_get_device(split_backend))) {
++            // between backends of one registry (two CUDA devices) the generic path below copies once with the
++            // backend's own call; across registries (Vulkan -> CUDA) through VRAMShare, else through pinned staging
 +            if (peer_vramshare && ggml_backend_sched_peer_copy_vramshare(sched, split_backend_id, input_backend, input, input_cpy)) {
 +                return false;
 +            }
@@ -315,7 +315,7 @@ index 1f0507c16..b583463da 100644
          }
      }
  
-@@ -2495,11 +2717,27 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2496,11 +2718,27 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
      int prev_backend_id = -1;
  
@@ -343,7 +343,7 @@ index 1f0507c16..b583463da 100644
          // ensure the previous split's async work has completed before we start
          // this split, the allocator may have reused buffer regions across splits
          if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
-@@ -2577,6 +2815,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2578,6 +2816,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
          }
  
@@ -358,7 +358,7 @@ index 1f0507c16..b583463da 100644
          prev_backend_id = split_backend_id;
      }
  
-@@ -2729,6 +2975,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -2730,6 +2976,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
              ggml_backend_event_free(sched->peer_stage_ev[b][k]);
          }
      }
@@ -367,7 +367,7 @@ index 1f0507c16..b583463da 100644
      ggml_free(sched->ctx);
      ggml_hash_set_free(&sched->hash_set);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8ebd66b5d..657d84693 100644
+index 328221eed..b34310fc2 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -95,6 +95,13 @@
@@ -384,7 +384,7 @@ index 8ebd66b5d..657d84693 100644
  
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  #include "ggml-backend-dl.h"
-@@ -5132,8 +5139,209 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -5136,8 +5143,209 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
