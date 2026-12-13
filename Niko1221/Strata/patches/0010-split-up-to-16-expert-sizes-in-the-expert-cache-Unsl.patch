@@ -1,0 +1,49 @@
+From 123e34937571fa4bb7b7a601c8dd9eb167091fba Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 01:11:12 +0100
+Subject: [PATCH 10/10] split: up to 16 expert sizes in the expert cache
+ (Unsloth's UD quants mix more than four)
+
+The expert cache groups the layers by their experts' (gate|up, down) bytes, one pool each, and allowed four. Unsloth's UD-Q2_K_XL,
+UD-IQ2_XS, UD-Q2_0, UD-Q3_K_XL and UD-IQ4_XS give each layer its own mix of expert types, so the engine stopped at load with
+"expert cache: more than 4 expert sizes", also with every expert in VRAM (the arena keeps a cache). Sixteen pools; the struct
+the kernels take by value grows by about 400 bytes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/model.cpp | 3 ++-
+ engine/src/split/src/model.hpp | 4 +++-
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index 35c458784..325d2db01 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -1653,7 +1653,8 @@ void card_fields(CardW& c, F f) {
+         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
+ }
+ #if !FNX_27B   // the 27B has no holder (plain loads only)
+-static_assert(sizeof(CardW) == 896, "CardW changed: put what load_card stores in card_fields, then update this size");
++// 1280 (was 896): the ExpertCache inside grew with EC_POOLS 16; place_experts makes it, the holder's image does not carry it
++static_assert(sizeof(CardW) == 1280, "CardW changed: put what load_card stores in card_fields, then update this size");
+ #endif
+ // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
+ template <typename F>
+diff --git a/engine/src/split/src/model.hpp b/engine/src/split/src/model.hpp
+index b41038ccb..a500a9b08 100644
+--- a/engine/src/split/src/model.hpp
++++ b/engine/src/split/src/model.hpp
+@@ -93,7 +93,9 @@ struct DW {
+ // window's experts that are not in a slot take one of their pool's (CLOCK: the first slot not used since the pool's
+ // hand last passed), copied in from RAM, and the layer's tables (LayerW gu_e.ep / down_e.ep: rows of ep_gu / ep_dn)
+ // follow. All device memory; the same steps on every card.
+-constexpr int EC_POOLS = 4;
++// 16 (was 4): Unsloth's UD quants give the layers more (gate|up, down) expert sizes than four, as each layer mixes its own
++// types (UD-Q2_K_XL: IQ2_XXS / IQ2_S / IQ3_XXS gate|up beside IQ4_NL / Q2_0 / Q5_0 down); the struct reaches the kernels by value
++constexpr int EC_POOLS = 16;
+ struct ExpertCache {
+     int n_slots = 0;                     // all pools'
+     int n_pools = 0;
+-- 
+2.53.0
+

@@ -1,0 +1,550 @@
+From ee1cc4541d8da1d96af0879ddf59f3e8f4cff4d1 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:57:10 +0100
+Subject: [PATCH 03/10] split(cuda): -DSTRATA_SPLIT_CUDA_PEER=ON builds the
+ probed peer push for the decode exchange on NVIDIA (opt-in, off by default)
+
+On AMD the split engine stores the decode window sums and the attention merge straight into the other cards'
+memory when its start probe passes (hip/peer.h); on NVIDIA it always goes through page-locked host memory.
+The shape the maintainers set for a CUDA peer path in #7224: its own CMake option, one named source file, the
+default binary without peer symbols, the AMD path's probe and fallback.
+
+STRATA_SPLIT_CUDA_PEER (OFF by default) compiles hip/peer_cuda.h in: cudaDeviceCanAccessPeer on every pair,
+cudaDeviceEnablePeerAccess, the AMD probe of every directed pair (4 MiB stored and compared in full on both
+sides, 200 flag round trips), then the existing push kernels with the mailboxes in device memory. One line
+says which exchange runs; any failure is the host exchange for the whole run; FNX_PEER=0 forces it. OFF, the
+preprocessed engine is the one before this change and the binary has no peer symbol.
+
+It needs CUDA peer access between every pair (NVLink, workstation cards, a P2P-enabled driver on GeForce cards).
+On three RTX 3090 with a P2P-enabled driver and NVIDIA's NCCL 2.32.6 (FNX_PF_NCCL=1), this build with its default
+against FNX_PEER=0: decode rounds 7 % shorter after 8K / 32K prompts (5-6 % at 64K-255K), the same tokens, prompts
+about 2 % slower; with the host exchange for the prompt, prompts 10-12 % slower.
+
+- hip/peer_cuda.h: hip/peer.h for CUDA (cudaMalloc for the mailboxes, %globaltimer for the probe's clock);
+  calls only cudaDeviceCanAccessPeer and cudaDeviceEnablePeerAccess, never a peer copy
+- engine.cu: #elif FNX_CUDA_PEER beside the AMD blocks (the include, the decision with CUDA_PEER_DEFAULT_ON,
+  cudaMalloc mailboxes, the ring.pk / att_ring.in allocation); the AMD path and the default build are unchanged
+- CMakeLists.txt: option STRATA_SPLIT_CUDA_PEER -> FNX_CUDA_PEER=1; peer_policy.hpp: CUDA_PEER_DEFAULT_ON
+- build_split_cuda.sh: PEER=1 builds it and lets exactly those two symbols through; the default build keeps
+  the check that fails on any peer symbol
+- test_split_engine.py: CUDA peer calls only in hip/peer_cuda.h, only enabling access; the include only under
+  FNX_CUDA_PEER, the define only from the option, the option OFF, the default pinned, the build check pinned
+- docs/SPLIT_ENGINE.md: the NVIDIA section, with measurements and what was validated where
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 12bfce7d87527421b9b6d47187538d8f81e45e9c)
+---
+ docs/SPLIT_ENGINE.md                      |  45 ++++++-
+ engine/src/split/CMakeLists.txt           |  15 ++-
+ engine/src/split/src/engine.cu            |  26 +++-
+ engine/src/split/src/hip/peer.h           |   4 +-
+ engine/src/split/src/hip/peer_cuda.h      | 154 ++++++++++++++++++++++
+ engine/src/split/src/hip/peer_policy.hpp  |   2 +
+ terminal/strata_control/split_engine.py   |   2 +-
+ terminal/tests/split/test_split_engine.py |  44 +++++--
+ tools/packaging/build_split_cuda.sh       |  14 +-
+ 9 files changed, 280 insertions(+), 26 deletions(-)
+ create mode 100644 engine/src/split/src/hip/peer_cuda.h
+
+diff --git a/docs/SPLIT_ENGINE.md b/docs/SPLIT_ENGINE.md
+index a9566dfec..796bd091b 100644
+--- a/docs/SPLIT_ENGINE.md
++++ b/docs/SPLIT_ENGINE.md
+@@ -60,9 +60,10 @@ up, the server starts the layer split itself (as above) and the load says so in
+ 
+ sFNX as published needs the cards to write into each other (CUDA peer access): GeForce drivers refuse that, and its start checks need the
+ IOMMU in identity mode, which most Linux PCs do not have by default. Here the buffers the cards exchange sums through live in page-locked
+-host memory that both cards read and write with ordinary loads and stores. The engine calls no peer API on NVIDIA (with `FNX_PF_NCCL=1`, NCCL makes
+-its own choice: see below): `terminal/tests/split/test_split_engine.py` fails if one appears in `engine/src/split`, and `tools/packaging/build_split_cuda.sh`
+-fails if the built engine can call one. The IOMMU and BAR1 start checks are removed because the path they protect no longer exists.
++host memory that both cards read and write with ordinary loads and stores. The engine calls no peer API on NVIDIA (with `FNX_PF_NCCL=1`, NCCL makes its own
++choice; a build with `-DSTRATA_SPLIT_CUDA_PEER=ON` pushes into the other cards' memory: both below): `terminal/tests/split/test_split_engine.py`
++fails if one appears in `engine/src/split` outside `hip/peer.h` (AMD) and `hip/peer_cuda.h` (compiled only into that build), and
++`tools/packaging/build_split_cuda.sh` fails if the default build can call one. The IOMMU and BAR1 start checks are removed because the path they protect no longer exists.
+ 
+ ### NCCL for the prompt sums on NVIDIA (opt-in)
+ 
+@@ -73,7 +74,7 @@ or `0`, nothing is loaded and nothing changes.
+ 
+ - **What it needs:** any `libnccl.so.2` the dynamic loader finds, for example NVIDIA's NCCL 2.x on `LD_LIBRARY_PATH`. The start line says which:
+   `fnx: The prompt sums use NCCL (libnccl.so.2).`
+-- **Peer access:** the engine still calls no peer API, but NCCL chooses its own way between the cards: host memory where the driver refuses peer
++- **Peer access:** the engine itself calls no peer API (unless built with the peer push, below), but NCCL chooses its own way between the cards: host memory where the driver refuses peer
+   access (GeForce cards on NVIDIA's driver), its own peer mappings where the driver offers P2P (NVLink, workstation cards, a P2P-enabled driver).
+   `NCCL_P2P_DISABLE=1` keeps it in host memory.
+ - **Answers:** NCCL rounds every card's part to fp16 before it adds, so answers can differ from the host exchange's after some tokens, as with
+@@ -100,6 +101,40 @@ PC. Between the two NCCL routes every answer was the same, token for token. On t
+ `strata-split-2`) NCCL through host memory read 8K and 32K prompts about 4 % faster than the host exchange. The default path is unchanged:
+ the engine built without this change read every prompt in the same time (within 0.3 %), gave the same tokens and printed the same lines.
+ 
++### The peer push for decode on NVIDIA (opt-in, at build time)
++
++A build with `-DSTRATA_SPLIT_CUDA_PEER=ON` (`PEER=1 tools/packaging/build_split_cuda.sh`; never the packaged binaries) runs the AMD path's peer
++push (below) on NVIDIA: kernels store the decode window sums and the attention merge straight into the other cards' memory instead of going
++through page-locked host memory. At start the engine checks that CUDA allows peer access between every pair of cards, enables it, and probes
++every directed pair (4 MiB stored and compared in full on both sides, 200 flag round trips). It says in one line which exchange it uses: if
++anything fails, the host exchange for the whole run. `FNX_PEER=0` forces the host exchange. Without the option nothing of this is compiled in:
++the binary has no peer symbol and runs exactly as before.
++
++- **What it needs:** CUDA peer access between every pair of cards (NVLink, workstation cards, or a P2P-enabled driver on GeForce cards). NVIDIA's
++  driver refuses it on GeForce cards; there the line is `fnx: The cards cannot push into each other's memory here (card 0 cannot access card 1):
++  using the host exchange for this run.`
++- **Decode only:** the prompt keeps its exchange (the host exchange, or NCCL with `FNX_PF_NCCL=1`). `FNX_PEER_PARTS=1` pushes only the window
++  sums, `2` only the attention merge (default `3`, both).
++- **Answers:** the same sums in the same order, so the same tokens as the host exchange.
++- **Validated** by the contributor on one PC only: three RTX 3090 on PCIe (no NVLink) with a P2P-enabled driver. Not run: NVLink, workstation
++  cards, two or four cards, Windows.
++
++Measured on the PC above (three RTX 3090 on PCIe, no NVLink) with a P2P-enabled build of the 615.71.09 driver, NVIDIA's NCCL 2.32.6,
++256 tokens generated, two prompts of each length; one peer build, with `FNX_PEER=0` and with its default. A round is one forward pass
++with its drafts (lower is better):
++
++| | `FNX_PEER=0` (host exchange) | Peer push (the default of this build) |
++| --- | --- | --- |
++| Decode after an 8,192-token prompt, ms a round | 15.68 | 14.56 (-7.1 %) |
++| Decode after a 32,768-token prompt, ms a round | 14.52 | 13.50 (-7.0 %) |
++| Prompt with `FNX_PF_NCCL=1`, tokens a second, 8K / 32K | 3,225 / 3,266 | 3,170 / 3,201 (-1.7 / -2.0 %) |
++| Prompt with the host exchange, tokens a second, 8K / 32K | 2,679 / 2,741 | 2,398 / 2,421 (-10.5 / -11.7 %) |
++
++Every answer was the same, token for token, and decode was as much faster with the host exchange for the prompt (rounds -6.8 / -6.7 %).
++After 64K, 128K and 255K-token prompts decode rounds were 5-6 % shorter too (the same code before the build option). With peer access
++on, the host exchange reads prompts 10-12 % slower (not explained yet), so pair the push with `FNX_PF_NCCL=1`. On the stock driver the
++same build printed the line above, ran the host exchange and gave the default build's answers at its speed (within 0.7 %).
++
+ ## AMD (Radeon AI PRO R9700, gfx1201)
+ 
+ The same sources build for HIP (`-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201`, `tools/packaging/build_split_hip.sh`): gfx12 WMMA tiles, wave32, the HIP runtime through the tree's
+@@ -112,7 +147,7 @@ if the self-test fails, the line says so and Strata starts the normal layer spli
+ 
+ The cards exchange sums differently from NVIDIA here. By default (`FNX_PEER` unset) the engine probes every directed pair of cards at start (kernel stores into the peer, a full read-back
+ compare, a flag round trip) and, if all pass, pushes the decode sums and the attention merge with kernel stores into the receiver's memory (never `hipMemcpyPeerAsync`); on any
+-failure, or with `FNX_PEER=0`, it uses the host-memory exchange for the whole run and prints one plain line. Peer access is enabled in exactly one file (`engine/src/split/src/hip/peer.h`), pinned by
++failure, or with `FNX_PEER=0`, it uses the host-memory exchange for the whole run and prints one plain line. HIP peer access is enabled in exactly one file (`engine/src/split/src/hip/peer.h`), pinned by
+ `terminal/tests/split/test_split_engine.py`. `FNX_PF_RCCL=1` (off by default, needs the peer push) sums the prompt chunks through RCCL, which is loaded with `dlopen` and never linked: without
+ `librccl.so.1`, or if its self-test fails, the engine says so in one line and keeps the host exchange (`tools/rccl_policy_test.cpp`). The numbers and open items for this path are an internal measurement; the run logs are not published.
+ 
+diff --git a/engine/src/split/CMakeLists.txt b/engine/src/split/CMakeLists.txt
+index 1ad47ca7a..df6ff9f55 100644
+--- a/engine/src/split/CMakeLists.txt
++++ b/engine/src/split/CMakeLists.txt
+@@ -6,16 +6,20 @@
+ # and the attention tiles (src/hip/mma.h, moe_mma.cuh), the driver's stream memory operations through hipStreamWrite/WaitValue32
+ # (src/hip/cuda.h), the rest through the tree's hip_compat shim plus src/hip/fnx_hip.h.
+ #
+-# No card ever writes into another card's memory: the buffers the cards exchange sums through live in page-locked host
+-# memory (src/engine.cu, src/prefill.cu), so no peer access is enabled, and tests/split/test_split_no_peer.py fails the
+-# build's tests if a peer API call appears in this directory.
++# No card writes into another card's memory on NVIDIA unless the build asks for it (STRATA_SPLIT_CUDA_PEER below): the
++# buffers the cards exchange sums through live in page-locked host memory (src/engine.cu, src/prefill.cu), and
++# tests/split/test_split_engine.py fails if a peer API call appears here outside src/hip/peer.h (AMD) and src/hip/peer_cuda.h.
+ #
+ #   STRATA_SPLIT_CARDS   card counts to build, e.g. "2;3" (default "2": 3 and 4 cards have not been run with the host exchange)
+ #   STRATA_SPLIT_ARCH    the one compute capability the kernels are built for (default: the first number in CMAKE_CUDA_ARCHITECTURES, else 86);
+ #                        the engine refuses a card of any other architecture
++#   STRATA_SPLIT_CUDA_PEER  NVIDIA, OFF by default: compiles src/hip/peer_cuda.h in, so the decode exchange is pushed into the other
++#                        cards' memory after a start probe of every pair (FNX_PEER=0 forces the host exchange); it needs CUDA P2P
++#                        between the cards. OFF, the binary has no peer symbol (tools/packaging/build_split_cuda.sh checks).
+ set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts strata-split is built for (2, 3, 4)")
+ set(STRATA_SPLIT_ARCH "" CACHE STRING "compute capability strata-split is built for (e.g. 86)")
+ set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path job: 64 (default) or 128")
++option(STRATA_SPLIT_CUDA_PEER "strata-split on NVIDIA: the probed peer push for decode (src/hip/peer_cuda.h); OFF: no peer symbol" OFF)
+ 
+ set(_fnx_hip OFF)
+ if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT APPLE)
+@@ -102,7 +106,7 @@ foreach(_p RANGE 0 8)
+ endforeach()
+ 
+ # DFlash2 on the split (src/split/src/df2_bridge.*): the main tree's drafter (src/core/dflash2.cpp, bind() compiled out: it copies head rows between cards with
+-# the peer API, which this engine never calls) and its kernels, in a library of their own; the fnx sources see only df2_bridge.hpp. CUDA builds of the split
++# the peer API, which this engine calls only in src/hip/peer.h and, built with STRATA_SPLIT_CUDA_PEER, peer_cuda.h) and its kernels, in a library of their own; the fnx sources see only df2_bridge.hpp. CUDA builds of the split
+ # must be configured with -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared (the engine links the shared runtime so the no-peer check can read its symbols)
+ set(_sp_df2 OFF)
+ if(TARGET strata_kernels AND TARGET strata_core)
+@@ -138,6 +142,9 @@ foreach(_n ${STRATA_SPLIT_CARDS})
+   target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+   target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
+                              FNX_DIR="${_sp}")
++  if(STRATA_SPLIT_CUDA_PEER)
++    target_compile_definitions(${_t} PRIVATE FNX_CUDA_PEER=1)
++  endif()
+   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+                         CXX_STANDARD 17)
+diff --git a/engine/src/split/src/engine.cu b/engine/src/split/src/engine.cu
+index 83074460f..0cc94dad4 100644
+--- a/engine/src/split/src/engine.cu
++++ b/engine/src/split/src/engine.cu
+@@ -25,6 +25,8 @@
+ #include <thread>
+ #if FNX_HIP
+ #include "hip/peer.h"
++#elif FNX_CUDA_PEER
++#include "hip/peer_cuda.h"   // NVIDIA, only in a build with -DSTRATA_SPLIT_CUDA_PEER=ON: the same push
+ #endif
+ #include "hip/rccl.h"   // RCCL on AMD, NCCL on NVIDIA (FNX_PF_NCCL): both loaded at run time
+ 
+@@ -135,7 +137,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+     }
+     pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;   // jobs of up to PF_JOB pairs per expert, at most
+     set_prompt_rows(pf_c_);
+-    // FNX_PEER (AMD only; hip/peer_policy.hpp has the rules: 0 host exchange, 1 try the peer push, unset the build's default): every directed pair is probed at start
++    // FNX_PEER (AMD, and NVIDIA built with STRATA_SPLIT_CUDA_PEER=ON; hip/peer_policy.hpp has the rules: 0 host exchange, 1 try the peer push, unset the build's default): every directed pair is probed at start
+     // (kernel stores into the peer, a full read-back compare on both sides, a flag round trip); any failure leaves the host exchange for the whole run with one line.
+     // FNX_PEER_PARTS: 1 the window sums, 2 the attention merge, 3 both (the default)
+     bool peer_on = false;
+@@ -170,6 +172,26 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+         own_dev(p);
+         return p;
+     };
++#elif FNX_CUDA_PEER
++    // NVIDIA built with STRATA_SPLIT_CUDA_PEER=ON: the same peer push for the decode exchange (the window sums and the attention merge), used only if every
++    // directed pair passes the probe (stores, full compares, flag round trips), so only where CUDA P2P works (NVLink, workstation cards, a P2P-enabled driver);
++    // FNX_PEER=0 forces the host exchange. The prompt path keeps its own exchange (NCCL or host memory). The default build has none of this.
++    {
++        std::vector<int> devs;
++        for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
++        const PeerDecision pd = peer_decide(std::getenv("FNX_PEER"), CUDA_PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
++        if (!pd.line.empty()) std::fprintf(stderr, "fnx: %s\n", pd.line.c_str());
++        peer_on = pd.use;
++        peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
++        if (peer_on) std::fprintf(stderr, "fnx: peer push (NVIDIA): %s%s pushed into the peers' memory\n", peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
++    }
++    auto pxalloc = [&](size_t bytes) -> void* {
++        void* p = nullptr;
++        if (cudaMalloc(&p, bytes) != cudaSuccess) throw std::runtime_error("FNX_PEER: device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
++        ck(cudaMemset(p, 0, bytes), "peer mailbox clear");
++        own_dev(p);
++        return p;
++    };
+ #endif
+     for (int c = 0; c < NCARD; ++c) {
+         const CardW& w = m.cards[c];
+@@ -301,7 +323,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+         b->ring.f32 = ring_f32();
+         b->ring.err = dalloc<unsigned>(1);
+         b->att_ring.card = c;
+-#if FNX_HIP
++#if FNX_HIP || FNX_CUDA_PEER
+         if (peer_on && (peer_parts & 1)) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
+         b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
+                                                      : hxalloc<unsigned long long>(att_ring_words());
+diff --git a/engine/src/split/src/hip/peer.h b/engine/src/split/src/hip/peer.h
+index fa905b088..7547b728e 100644
+--- a/engine/src/split/src/hip/peer.h
++++ b/engine/src/split/src/hip/peer.h
+@@ -1,5 +1,5 @@
+-// AMD only: peer access between the cards, and the start probe that decides whether the engine may use it (the policy is hip/peer_policy.hpp). The only file
+-// under src/split that enables peer access (tests/split/test_split_engine.py allows exactly this one, and only for HIP). Measured on 4 x Radeon AI PRO R9700
++// AMD: peer access between the cards, and the start probe that decides whether the engine may use it (the policy is hip/peer_policy.hpp). The only file
++// under src/split that enables HIP peer access (hip/peer_cuda.h is its NVIDIA build, only with STRATA_SPLIT_CUDA_PEER=ON; tests/split/test_split_engine.py allows these two). Measured on 4 x Radeon AI PRO R9700
+ // (phaseA-tests/sfnx/RESULTS-HIP.md, peer test): every directed pair can access its peer, kernel stores into a peer's memory run at 27-28 GB/s with 0 mismatching
+ // words, and a flag round trip over peer memory takes 2.1-2.3 us (13-20 us through stream memory ops). Kernel READS from a peer are slow across the two pairs
+ // (7.5 GB/s), so the engine only pushes: the sender stores into the receiver's memory, the receiver reads its own. hipMemcpyPeerAsync is NOT used. Nothing on the
+diff --git a/engine/src/split/src/hip/peer_cuda.h b/engine/src/split/src/hip/peer_cuda.h
+new file mode 100644
+index 000000000..b7657fb0d
+--- /dev/null
++++ b/engine/src/split/src/hip/peer_cuda.h
+@@ -0,0 +1,154 @@
++// NVIDIA build of hip/peer.h: peer access between the cards and the start probe. Compiled only into a build with -DSTRATA_SPLIT_CUDA_PEER=ON (engine.cu,
++// FNX_CUDA_PEER): the default NVIDIA binary has no peer symbol. In that build the probe runs at start unless FNX_PEER=0 (hip/peer_policy.hpp,
++// CUDA_PEER_DEFAULT_ON). The only file under src/split that calls the CUDA peer API, and only cudaDeviceCanAccessPeer and cudaDeviceEnablePeerAccess
++// (tests/split/test_split_engine.py and tools/packaging/build_split_cuda.sh PEER=1 allow exactly these). Made from hip/peer.h: hip -> cuda, the mailboxes are plain
++// cudaMalloc device memory a peer's kernel stores land in, the probe's wall clock is %globaltimer. It needs CUDA P2P between every pair of cards: GeForce cards
++// on NVIDIA's driver fail cudaDeviceCanAccessPeer and the engine keeps the host exchange. Measured on 3 x RTX 3090 with a P2P-enabled driver (615.71.09): every
++// directed pair stored 4 MiB and compared it in full on both sides, flag round trips at most 2.5 us. As on AMD the engine only pushes: the sender stores into
++// the receiver's memory, the receiver reads its own. cudaMemcpyPeerAsync is NOT used.
++#pragma once
++
++#include <cuda_runtime.h>
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "peer_policy.hpp"
++
++namespace fnx {
++
++namespace peer_detail {
++__device__ inline long long wall_clock64() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return (long long) t; }
++__global__ void k_fill(unsigned* p, size_t n, unsigned seed) {   // remote stores into the peer's buffer
++    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) p[e] = seed ^ (unsigned) (e * 2654435761u);
++}
++__global__ void k_cmp(const unsigned* p, size_t n, unsigned seed, unsigned* bad) {
++    unsigned b = 0;
++    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) b += p[e] != (seed ^ (unsigned) (e * 2654435761u));
++    if (b) atomicAdd(bad, b);
++}
++// flag ping-pong over peer memory: both sides run `trips` round trips, a bounded wait (1 s at 100 MHz); ok[0] = 1 if this side completed
++__global__ void k_ping(volatile unsigned* mine, volatile unsigned* theirs, int trips, int first, unsigned* ok) {
++    if (threadIdx.x != 0) return;
++    const long long limit = 1000000000LL;   // 1 s of %globaltimer (ns)
++    for (int i = 1; i <= trips; ++i) {
++        if (first) { *theirs = (unsigned) i; __threadfence_system(); }
++        const long long t0 = wall_clock64();
++        while (*mine < (unsigned) i)
++            if (wall_clock64() - t0 > limit) return;
++        if (!first) { *theirs = (unsigned) i; __threadfence_system(); }
++    }
++    *ok = 1;
++}
++}  // namespace peer_detail
++
++#undef FNX_PEER_CK
++#define FNX_PEER_CK(x, what)                                                                                  \
++    do {                                                                                                      \
++        const cudaError_t e_ = (x);                                                                            \
++        if (e_ != cudaSuccess) {                                                                               \
++            cudaGetLastError();                                                                                \
++            why = std::string(what) + ": " + cudaGetErrorString(e_);                                           \
++            return false;                                                                                     \
++        }                                                                                                     \
++    } while (0)
++
++// Enable access between every pair, then probe every directed pair: kernel stores into the peer (4 MiB of device memory), compared in full by the
++// peer (local read) and read back in full by the sender (remote read), and 200 flag round trips over peer memory. why: what passed, or what failed.
++inline bool peer_enable_and_probe(const std::vector<int>& devs, std::string& why) {
++    using namespace peer_detail;
++    for (int a : devs)
++        for (int b : devs) {
++            if (a == b) continue;
++            int can = 0;
++            if (cudaDeviceCanAccessPeer(&can, a, b) != cudaSuccess || !can) {
++                why = "card " + std::to_string(a) + " cannot access card " + std::to_string(b);
++                return false;
++            }
++        }
++    for (int a : devs) {
++        FNX_PEER_CK(cudaSetDevice(a), "set device");
++        for (int b : devs) {
++            if (a == b) continue;
++            const cudaError_t e = cudaDeviceEnablePeerAccess(b, 0);
++            if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
++                cudaGetLastError();
++                why = "enabling access from card " + std::to_string(a) + " to card " + std::to_string(b) + ": " + cudaGetErrorString(e);
++                return false;
++            }
++        }
++    }
++    const size_t n = (size_t) 1 << 20;   // words: 4 MiB
++    double worst_rt = 0.0;
++    for (size_t ia = 0; ia < devs.size(); ++ia)
++        for (size_t ib = 0; ib < devs.size(); ++ib) {
++            if (ia == ib) continue;
++            const int a = devs[ia], b = devs[ib];
++            const std::string pair = "card " + std::to_string(a) + " -> card " + std::to_string(b);
++            unsigned *buf = nullptr, *bad_a = nullptr, *bad_b = nullptr, *fa = nullptr, *fb = nullptr, *oka = nullptr, *okb = nullptr;
++            const unsigned seed = 0x5eed0000u + (unsigned) (a * 16 + b);
++            bool pass = true;
++            std::string pwhy;
++            auto cleanup = [&] {
++                cudaSetDevice(b); if (buf) cudaFree(buf); if (bad_b) cudaFree(bad_b); if (fb) cudaFree(fb); if (okb) cudaFree(okb);
++                cudaSetDevice(a); if (bad_a) cudaFree(bad_a); if (fa) cudaFree(fa); if (oka) cudaFree(oka);
++            };
++            do {
++                unsigned h = 0;
++                std::string& why_ = pwhy;
++                auto fail = [&](const std::string& s) { pass = false; why_ = pair + ": " + s; };
++                if (cudaSetDevice(b) != cudaSuccess) { fail("set device"); break; }
++                if (cudaMalloc((void**) &buf, n * 4) != cudaSuccess || cudaMemset(buf, 0, n * 4) != cudaSuccess ||
++                    cudaMalloc((void**) &bad_b, 4) != cudaSuccess || cudaMemset(bad_b, 0, 4) != cudaSuccess ||
++                    cudaMalloc((void**) &fb, 256) != cudaSuccess || cudaMemset(fb, 0, 256) != cudaSuccess ||
++                    cudaMalloc((void**) &okb, 4) != cudaSuccess || cudaMemset(okb, 0, 4) != cudaSuccess) { cudaGetLastError(); fail("allocation on the receiving card"); break; }
++                if (cudaSetDevice(a) != cudaSuccess) { fail("set device"); break; }
++                if (cudaMalloc((void**) &bad_a, 4) != cudaSuccess || cudaMemset(bad_a, 0, 4) != cudaSuccess ||
++                    cudaMalloc((void**) &fa, 256) != cudaSuccess || cudaMemset(fa, 0, 256) != cudaSuccess ||
++                    cudaMalloc((void**) &oka, 4) != cudaSuccess || cudaMemset(oka, 0, 4) != cudaSuccess) { cudaGetLastError(); fail("allocation on the sending card"); break; }
++                // 1. the sender stores into the receiver's memory
++                k_fill<<<64, 256>>>(buf, n, seed);
++                if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); fail("the store kernel failed"); break; }
++                // 2. the receiver compares in full (local read)
++                if (cudaSetDevice(b) != cudaSuccess) { fail("set device"); break; }
++                k_cmp<<<64, 256>>>(buf, n, seed, bad_b);
++                if (cudaDeviceSynchronize() != cudaSuccess || cudaMemcpy(&h, bad_b, 4, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); fail("the compare kernel failed"); break; }
++                if (h) { fail(std::to_string(h) + " of " + std::to_string(n) + " words arrived wrong"); break; }
++                // 3. the sender reads it all back (remote read)
++                if (cudaSetDevice(a) != cudaSuccess) { fail("set device"); break; }
++                k_cmp<<<64, 256>>>(buf, n, seed, bad_a);
++                if (cudaDeviceSynchronize() != cudaSuccess || cudaMemcpy(&h, bad_a, 4, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); fail("the read-back kernel failed"); break; }
++                if (h) { fail(std::to_string(h) + " of " + std::to_string(n) + " words read back wrong"); break; }
++                // 4. flag round trips: a first, b second, both kernels bounded
++                const int trips = 200;
++                cudaStream_t sa, sb;
++                if (cudaSetDevice(a) != cudaSuccess || cudaStreamCreateWithFlags(&sa, cudaStreamNonBlocking) != cudaSuccess) { fail("stream"); break; }
++                if (cudaSetDevice(b) != cudaSuccess || cudaStreamCreateWithFlags(&sb, cudaStreamNonBlocking) != cudaSuccess) { cudaStreamDestroy(sa); fail("stream"); break; }
++                const auto t0 = std::chrono::steady_clock::now();
++                cudaSetDevice(b); k_ping<<<1, 64, 0, sb>>>(fb, fa, trips, 0, okb);
++                cudaSetDevice(a); k_ping<<<1, 64, 0, sa>>>(fa, fb, trips, 1, oka);
++                cudaSetDevice(a); const cudaError_t ea = cudaStreamSynchronize(sa);
++                cudaSetDevice(b); const cudaError_t eb = cudaStreamSynchronize(sb);
++                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / trips;
++                cudaSetDevice(a); cudaStreamDestroy(sa); cudaSetDevice(b); cudaStreamDestroy(sb);
++                unsigned va = 0, vb = 0;
++                cudaSetDevice(a); cudaMemcpy(&va, oka, 4, cudaMemcpyDeviceToHost);
++                cudaSetDevice(b); cudaMemcpy(&vb, okb, 4, cudaMemcpyDeviceToHost);
++                if (ea != cudaSuccess || eb != cudaSuccess || !va || !vb) { cudaGetLastError(); fail("the peer flag round trip did not complete"); break; }
++                if (us > worst_rt) worst_rt = us;
++            } while (false);
++            cleanup();
++            if (!pass) { why = pwhy; return false; }
++        }
++    char buf[160];
++    std::snprintf(buf, sizeof buf, "all %zu directed pairs: 4 MiB stored, compared in full on both sides, flag round trip at most %.1f us", devs.size() * (devs.size() - 1), worst_rt);
++    why = buf;
++    return true;
++}
++#undef FNX_PEER_CK
++
++}  // namespace fnx
+diff --git a/engine/src/split/src/hip/peer_policy.hpp b/engine/src/split/src/hip/peer_policy.hpp
+index b7c13ef3f..dff1d9e6a 100644
+--- a/engine/src/split/src/hip/peer_policy.hpp
++++ b/engine/src/split/src/hip/peer_policy.hpp
+@@ -16,6 +16,8 @@ namespace fnx {
+ 
+ // The default when FNX_PEER is unset: off until the screens (RESULTS-HIP.md) say the peer push beats the host exchange on the 8-user round and the 103K prompt.
+ constexpr bool PEER_DEFAULT_ON = true;
++// NVIDIA, only in a build with -DSTRATA_SPLIT_CUDA_PEER=ON (hip/peer_cuda.h): the build is the opt-in, so the probe runs unless FNX_PEER=0, as on AMD.
++constexpr bool CUDA_PEER_DEFAULT_ON = true;
+ 
+ struct PeerDecision {
+     bool use = false;
+diff --git a/terminal/strata_control/split_engine.py b/terminal/strata_control/split_engine.py
+index 3db42755e..c7841ebc6 100644
+--- a/terminal/strata_control/split_engine.py
++++ b/terminal/strata_control/split_engine.py
+@@ -1,7 +1,7 @@
+ """strata-split: when the all-cards split engine may run, and the run config for it. AUTOMATIC by default (mode "auto"), with an off switch.
+ 
+ `strata-split-N` (src/split, from sFNX, MIT, Copyright (c) 2026 John Fink) gives every card a share of EVERY layer instead of some
+-layers, and the cards exchange the layer sums through page-locked host memory (no peer access anywhere). On two RTX A6000 with
++layers, and the cards exchange the layer sums through page-locked host memory (no peer access by default). On two RTX A6000 with
+ UD-Q4_K_XL it decodes 40-95% faster than the normal layer split (phaseA-tests/sfnx/RESULTS.md). The owner's decision: it runs by itself whenever the
+ rule below says yes ("auto", the default), and `strata launch --split-engine off` (or "split_engine": "off" in the run config, or
+ STRATA_SPLIT_ENGINE=0) turns it off; "on" asks for it and says why in one line when it cannot run. In auto a "no" is silent: the normal
+diff --git a/terminal/tests/split/test_split_engine.py b/terminal/tests/split/test_split_engine.py
+index e960c93b7..764b42c57 100644
+--- a/terminal/tests/split/test_split_engine.py
++++ b/terminal/tests/split/test_split_engine.py
+@@ -1,4 +1,4 @@
+-"""strata_control/split_engine.py (when the all-cards split engine may run) and src/split (no peer access in any path)."""
++"""strata_control/split_engine.py (when the all-cards split engine may run) and src/split (no peer access unless asked for and probed)."""
+ 
+ from __future__ import annotations
+ 
+@@ -714,15 +714,17 @@ class HipArchSources(unittest.TestCase):
+ 
+ 
+ class NoPeerAccess(unittest.TestCase):
+-    """Pictures of the rule 'no peer access in any path' for the NVIDIA split: nothing under src/split may call the CUDA peer APIs, and the HIP peer APIs
+-    appear in exactly one file, src/split/src/hip/peer.h (AMD only: the owner allowed peer access on the R9700 "if faster, with fallback", 2026-11-02; it runs only
+-    after a start probe of every directed pair, and FNX_PEER=0 forces the host exchange). The built NVIDIA engine is also checked with nm in
+-    packaging/build_split_cuda.sh."""
++    """Pictures of the rule 'no peer access unless asked for and probed': the HIP peer APIs appear in exactly one file, src/split/src/hip/peer.h (AMD: the owner
++    allowed peer access on the R9700 "if faster, with fallback", 2026-11-02; it runs only after a start probe of every directed pair, and FNX_PEER=0 forces the
++    host exchange), and the CUDA ones in exactly one file, src/split/src/hip/peer_cuda.h (NVIDIA: compiled only with -DSTRATA_SPLIT_CUDA_PEER=ON, after the same
++    probe, FNX_PEER=0 forcing the host exchange; enabling access only, never a peer copy). The built NVIDIA engine is also checked with nm in
++    packaging/build_split_cuda.sh: no peer symbol by default, the two peer-access calls only with PEER=1."""
+ 
+     FORBIDDEN = re.compile(r"\b(cudaDeviceEnablePeerAccess|cudaDeviceDisablePeerAccess|cuCtxEnablePeerAccess|cudaMemcpyPeer(?:Async)?|"
+                            r"cudaMemcpy3DPeer(?:Async)?|cuMemcpyPeer(?:Async)?|cuMemcpy3DPeer(?:Async)?)\b")
+     FORBIDDEN_HIP = re.compile(r"\b(hipDeviceEnablePeerAccess|hipDeviceDisablePeerAccess|hipMemcpyPeer(?:Async)?|hipMemcpy3DPeer(?:Async)?|hipCtxEnablePeerAccess)\b")
+     HIP_PEER_FILE = "src/split/src/hip/peer.h"
++    CUDA_PEER_FILE = "src/split/src/hip/peer_cuda.h"
+ 
+     def _code_lines(self):
+         for p in sorted((ROOT.parent / "engine" / "src" / "split").rglob("*")):
+@@ -731,9 +733,35 @@ class NoPeerAccess(unittest.TestCase):
+             for n, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                 yield p, n, line, line.split("//", 1)[0]
+ 
+-    def test_no_cuda_peer_call_in_the_engine_sources(self):
+-        bad = [f"{p.relative_to(ROOT)}:{n}: {line.strip()[:100]}" for p, n, line, code in self._code_lines() if self.FORBIDDEN.search(code)]
+-        self.assertEqual(bad, [], "CUDA peer access in the split engine:\n" + "\n".join(bad))
++    def test_cuda_peer_calls_only_in_the_one_probed_file(self):
++        bad = [f"{p.relative_to(ROOT.parent / "engine").as_posix()}:{n}: {line.strip()[:100]}" for p, n, line, code in self._code_lines()
++               if self.FORBIDDEN.search(code) and p.relative_to(ROOT.parent / "engine").as_posix() != self.CUDA_PEER_FILE]
++        self.assertEqual(bad, [], "CUDA peer access outside " + self.CUDA_PEER_FILE + ":\n" + "\n".join(bad))
++
++    def test_the_cuda_peer_file_only_enables_access(self):
++        text = (ROOT.parent / "engine" / self.CUDA_PEER_FILE).read_text(encoding="utf-8")
++        code = "\n".join(l.split("//", 1)[0] for l in text.splitlines())
++        self.assertIn("cudaDeviceEnablePeerAccess", code)
++        self.assertEqual(sorted(set(self.FORBIDDEN.findall(code))), ["cudaDeviceEnablePeerAccess"])   # no disable, no peer copies, no driver API
++
++    def test_the_cuda_peer_file_is_built_only_with_its_option_and_the_default_is_pinned(self):
++        # the maintainers' shape (#7224): its own CMake option, OFF by default, so the default NVIDIA binary has no peer symbol
++        sp = ROOT.parent / "engine" / "src" / "split"
++        engine = (sp / "src" / "engine.cu").read_text(encoding="utf-8")
++        i = engine.index('#include "hip/peer_cuda.h"')
++        self.assertEqual(engine[:i].rstrip().splitlines()[-1].strip(), "#elif FNX_CUDA_PEER")
++        self.assertIn('peer_decide(std::getenv("FNX_PEER"), CUDA_PEER_DEFAULT_ON,', engine)
++        cmake = (sp / "CMakeLists.txt").read_text(encoding="utf-8")
++        self.assertRegex(cmake, r'option\(STRATA_SPLIT_CUDA_PEER "[^"]*" OFF\)')
++        self.assertRegex(cmake, r"if\(STRATA_SPLIT_CUDA_PEER\)\s+target_compile_definitions\(\$\{_t\} PRIVATE FNX_CUDA_PEER=1\)\s+endif\(\)")
++        self.assertEqual(cmake.count("FNX_CUDA_PEER"), 1)   # defined there and nowhere else
++        policy = (sp / "src" / "hip" / "peer_policy.hpp").read_text(encoding="utf-8")
++        self.assertRegex(policy, r"constexpr bool CUDA_PEER_DEFAULT_ON = (false|true);")
++        build = (ROOT.parent / "tools" / "packaging" / "build_split_cuda.sh").read_text(encoding="utf-8")
++        self.assertIn('-DSTRATA_SPLIT_CUDA_PEER=$cuda_peer', build)
++        self.assertIn('peer=$(nm -D --undefined-only "$exe" | grep -i peer || true)', build)   # any peer symbol fails the default build
++        self.assertIn('[ "$PEER" != 1 ] || peer=', build)                                        # only PEER=1 lets the two calls through
++        self.assertIn("cudaDeviceCanAccessPeer|cudaDeviceEnablePeerAccess", build)
+ 
+     def test_hip_peer_calls_only_in_the_one_probed_file(self):
+         bad = [f"{p.relative_to(ROOT.parent / "engine").as_posix()}:{n}: {line.strip()[:100]}" for p, n, line, code in self._code_lines()
+diff --git a/tools/packaging/build_split_cuda.sh b/tools/packaging/build_split_cuda.sh
+index 79d30dde5..aa6f9f8dd 100644
+--- a/tools/packaging/build_split_cuda.sh
++++ b/tools/packaging/build_split_cuda.sh
+@@ -3,12 +3,14 @@
+ # so package_engine.py can ship it with `--include 'strata-split-*'` beside `strata`.  One executable per card count and one architecture
+ # (the engine refuses a card of any other architecture).  RUNPATH $ORIGIN: it finds cudart/cublas beside itself.
+ #
+-#   SRC=<checkout> B=<build dir> CUDA=/usr/local/cuda-13.1 [ARCH=86] [CARDS="2"] [JOBS=8]  tools/packaging/build_split_cuda.sh
++#   SRC=<checkout> B=<build dir> CUDA=/usr/local/cuda-13.1 [ARCH=86] [CARDS="2"] [JOBS=8] [PEER=1]  tools/packaging/build_split_cuda.sh
+ #
+ # ARCH is one compute capability; 86 is the one that has been run (2 RTX A6000). CARDS lists the counts to build; 3 and 4 build but have
+ # not been run with the host exchange, and the launcher keeps them off unless a tester allows them (terminal/strata_control/split_engine.py).
+ # After the build the script FAILS if the binary can call any CUDA peer-access function (the engine must not map one card into another),
+ # or links libnccl (FNX_PF_NCCL loads it at run time with dlopen; NCCL is optional and not shipped).
++# PEER=1 (not for the packages) builds with -DSTRATA_SPLIT_CUDA_PEER=ON, the probed peer push of src/hip/peer_cuda.h: that binary may reference
++# cudaDeviceCanAccessPeer and cudaDeviceEnablePeerAccess and no other peer function.
+ # Prints the binary paths, one per line, last.
+ set -eu
+ SRC=${SRC:-$(cd "$(dirname "$0")/../.." && pwd)}
+@@ -17,20 +19,24 @@ CUDA=${CUDA:?CUDA=<toolkit root>}
+ ARCH=${ARCH:-86}
+ CARDS=${CARDS:-2}
+ JOBS=${JOBS:-8}
++PEER=${PEER:-0}
++cuda_peer=OFF; [ "$PEER" != 1 ] || cuda_peer=ON
+ export PATH=$CUDA/bin:$PATH
+ rm -f "$B/CMakeCache.txt"
+ cmake -G Ninja -S "$SRC/engine" -B "$B" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_BUILD_SPLIT=ON \
+   "-DSTRATA_SPLIT_CARDS=${CARDS// /;}" -DSTRATA_SPLIT_ARCH="$ARCH" "-DCMAKE_CUDA_ARCHITECTURES=$ARCH" -DCMAKE_CUDA_COMPILER="$CUDA/bin/nvcc" \
+-  -DCUDAToolkit_ROOT="$CUDA" -DSTRATA_NATIVE_EXPERTS=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
++  -DCUDAToolkit_ROOT="$CUDA" -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_SPLIT_CUDA_PEER=$cuda_peer -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+   -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN'
+ out=""
+ for n in $CARDS; do
+   ninja -j "$JOBS" -C "$B" "strata-split-$n"
+   exe=$(find "$B" -name "strata-split-$n" -type f | head -1)
+   [ -x "$exe" ] || { echo "build_split_cuda.sh: no strata-split-$n" >&2; exit 1; }
+-  if nm -D --undefined-only "$exe" | grep -qi peer; then
++  peer=$(nm -D --undefined-only "$exe" | grep -i peer || true)
++  [ "$PEER" != 1 ] || peer=$(printf '%s\n' "$peer" | grep -v -E ' (cudaDeviceCanAccessPeer|cudaDeviceEnablePeerAccess)(@|$)' || true)
++  if [ -n "$peer" ]; then
+     echo "build_split_cuda.sh: $exe can call a CUDA peer function:" >&2
+-    nm -D --undefined-only "$exe" | grep -i peer >&2
++    echo "$peer" >&2
+     exit 1
+   fi
+   if readelf -d "$exe" | grep -qi 'NEEDED.*nccl'; then
+-- 
+2.53.0
+

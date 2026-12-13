@@ -1,0 +1,383 @@
+From a7b56a3a6e1278ccc2a8ee2c37fbf255baf73cce Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:17:31 +0100
+Subject: [PATCH 08/10] split: read Unsloth's UD-IQ4_XS, UD-Q3_K_XL,
+ UD-Q2_K_XL, UD-IQ2_XS and UD-Q2_0 (Q5_0 and IQ2_XXS routed experts)
+
+The all-cards split engine refused every Unsloth UD quant of Qwen3.8-Flash-Next below UD-Q4_K_XL but UD-IQ3_XXS: their routed
+experts carry Q5_0 (down, some layers) and IQ2_XXS (gate|up, some layers), which the engine had no dot or tile for.
+
+- qdot.cuh: ggml's vec_dot_q5_0_q8_1 and vec_dot_iq2_xxs_q8_1 (vecdotq.cuh, MIT, the same pin as the other dots), qtraits, VDR 2
+- moe_mma_iq.cuh: prompt-path tiles MmTile<T_Q5_0> and MmTile<T_IQ2_XXS>, ggml's dequantize_q5_0 / dequantize_iq2_xxs rounded once to f16
+- kernels.cu, moe_mma.cu: the two types in every routed-expert launch (decode, big jobs, gate|up with the shared expert, MMA)
+- model.cpp, gguf.cpp/.hpp: accepted types, IQ2_XXS block size, an IQ2_XXS file counts as an i-quant set (its small tensors convert)
+- engine.cu: the shared expert rides in the routed gate|up launch for these types too
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/engine.cu      |  2 +-
+ engine/src/split/src/gguf.cpp       |  4 +-
+ engine/src/split/src/gguf.hpp       |  2 +-
+ engine/src/split/src/kernels.cu     | 10 ++++
+ engine/src/split/src/model.cpp      |  2 +-
+ engine/src/split/src/moe_mma.cu     |  2 +
+ engine/src/split/src/moe_mma_iq.cuh | 77 ++++++++++++++++++++++++-
+ engine/src/split/src/qdot.cuh       | 88 ++++++++++++++++++++++++++++-
+ 8 files changed, 181 insertions(+), 6 deletions(-)
+
+diff --git a/engine/src/split/src/engine.cu b/engine/src/split/src/engine.cu
+index 604a80d55..730c819ae 100644
+--- a/engine/src/split/src/engine.cu
++++ b/engine/src/split/src/engine.cu
+@@ -985,7 +985,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
+     // (every expert type moe_gate_up handles; FNX_SH_FUSE=0 puts the non-Q4_K types back on the second stream)
+     static const bool sh_all = env_int("FNX_SH_FUSE", 1) != 0;
+-    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
++    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S || L.gu_e.type == T_IQ2_XXS || L.gu_e.type == T_Q5_0))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+     if (!sh_in) {
+         ck(cudaEventRecord(b.fork, b.st), "fork");
+         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
+diff --git a/engine/src/split/src/gguf.cpp b/engine/src/split/src/gguf.cpp
+index 43f1362b1..01315d4d5 100644
+--- a/engine/src/split/src/gguf.cpp
++++ b/engine/src/split/src/gguf.cpp
+@@ -64,6 +64,7 @@ TypeInfo type_info(uint32_t t) {
+         case T_IQ3_XXS: return {256, 98};
+         case T_IQ3_S: return {256, 110};
+         case T_IQ2_S: return {256, 82};
++        case T_IQ2_XXS: return {256, 66};
+         case T_IQ4_XS: return {256, 136};
+         case T_Q2_0: return {64, 18};
+     }
+@@ -153,7 +154,8 @@ Gguf::Gguf(const std::string& first) {
+ void Gguf::convert_small_tensors() {
+     bool mixed = false;
+     for (const auto& kv : tensors_)
+-        mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
++        mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0 ||
++                 kv.second.type == T_IQ2_XXS;
+     iq_experts_ = mixed;
+     if (!mixed) return;
+     // #5800: every tensor is converted on its own (its own input, its own output vector), so the conversions run on several threads: one thread took 62 s of
+diff --git a/engine/src/split/src/gguf.hpp b/engine/src/split/src/gguf.hpp
+index 88d0dc335..0bc7d5b03 100644
+--- a/engine/src/split/src/gguf.hpp
++++ b/engine/src/split/src/gguf.hpp
+@@ -22,7 +22,7 @@ namespace fnx {
+ 
+ enum GgmlType : uint32_t {
+     T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q4_1 = 3, T_Q5_0 = 6, T_Q5_1 = 7, T_Q8_0 = 8, T_Q8_1 = 9, T_Q2_K = 10,
+-    T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_Q8_K = 15, T_IQ3_XXS = 18, T_IQ4_NL = 20, T_IQ3_S = 21, T_IQ2_S = 22,
++    T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_Q8_K = 15, T_IQ2_XXS = 16, T_IQ3_XXS = 18, T_IQ4_NL = 20, T_IQ3_S = 21, T_IQ2_S = 22,
+     T_IQ4_XS = 23, T_BF16 = 30, T_Q2_0 = 42,   // 42: Strata's 64-value 2-bit blocks (not in llama.cpp)
+ };
+ 
+diff --git a/engine/src/split/src/kernels.cu b/engine/src/split/src/kernels.cu
+index 36f8d3dc0..395ca7439 100644
+--- a/engine/src/split/src/kernels.cu
++++ b/engine/src/split/src/kernels.cu
+@@ -119,6 +119,8 @@ template <GgmlType type> __device__ __forceinline__ float vdot(const void* v, co
+     else if constexpr (type == T_Q4_K) return vec_dot_q4_K_q8_1(v, y, kbx, iqs);
+     else if constexpr (type == T_Q5_K) return vec_dot_q5_K_q8_1(v, y, kbx, iqs);
+     else if constexpr (type == T_Q5_1) return vec_dot_q5_1_q8_1(v, y, kbx, iqs);
++    else if constexpr (type == T_Q5_0) return vec_dot_q5_0_q8_1(v, y, kbx, iqs);
++    else if constexpr (type == T_IQ2_XXS) return vec_dot_iq2_xxs_q8_1(v, y, kbx, iqs);
+     else if constexpr (type == T_Q4_0) return vec_dot_q4_0_q8_1(v, y, kbx, iqs);
+     else if constexpr (type == T_Q6_K) return vec_dot_q6_K_q8_1(v, y, kbx, iqs);
+     else if constexpr (type == T_IQ4_NL) return vec_dot_iq4_nl_q8_1(v, y, kbx, iqs);
+@@ -145,6 +147,8 @@ template <GgmlType type> constexpr int vdr_of() {
+     else if constexpr (type == T_Q4_K) return VDR_Q4_K;
+     else if constexpr (type == T_Q5_K) return VDR_Q5_K;
+     else if constexpr (type == T_Q5_1) return VDR_Q5_1;
++    else if constexpr (type == T_Q5_0) return VDR_Q5_0;
++    else if constexpr (type == T_IQ2_XXS) return VDR_IQ2_XXS;
+     else if constexpr (type == T_Q4_0) return VDR_Q4_0;
+     else if constexpr (type == T_Q6_K) return VDR_Q6_K;
+     else if constexpr (type == T_IQ4_NL) return VDR_IQ4_NL;
+@@ -2169,6 +2173,8 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
+             break;
+         case T_Q5_K: moe_launch<T_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_Q5_1: moe_launch<T_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
++        case T_Q5_0: moe_launch<T_Q5_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
++        case T_IQ2_XXS: moe_launch<T_IQ2_XXS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_Q4_0: moe_launch<T_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_Q8_0: moe_launch<T_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_IQ4_NL: moe_launch<T_IQ4_NL>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+@@ -2217,6 +2223,8 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int
+         case T_Q4_K: gu_q4k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_Q5_K: gu_sd_launch<T_Q5_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_Q5_1: gu_sd_launch<T_Q5_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
++        case T_Q5_0: gu_sd_launch<T_Q5_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
++        case T_IQ2_XXS: gu_sd_launch<T_IQ2_XXS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_Q4_0: gu_sd_launch<T_Q4_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_Q8_0: gu_sd_launch<T_Q8_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_IQ4_NL: gu_sd_launch<T_IQ4_NL>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+@@ -2244,6 +2252,8 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
+             break;
+         case T_Q5_K: moe_launch_big<T_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_Q5_1: moe_launch_big<T_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
++        case T_Q5_0: moe_launch_big<T_Q5_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
++        case T_IQ2_XXS: moe_launch_big<T_IQ2_XXS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_Q4_0: moe_launch_big<T_Q4_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_Q8_0: moe_launch_big<T_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_IQ4_NL: moe_launch_big<T_IQ4_NL>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index f5c2eed68..5dee42179 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -1282,7 +1282,7 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
+ // the cards (the app's rule, strata_control/split_engine.py, refuses it earlier; this is the same check for a start that skipped the rule). The
+ // server then starts the normal layer split. Q2_0 is not listed: the Gguf has already repacked it to Q4_0.
+ static void check_supported(const Gguf& g) {
+-    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
++    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q5_0, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S, T_IQ2_XXS};
+     for (const auto& kv : g.tensors()) {
+         const std::string& n = kv.first;
+         if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;
+diff --git a/engine/src/split/src/moe_mma.cu b/engine/src/split/src/moe_mma.cu
+index ecf58de13..da0aa855b 100644
+--- a/engine/src/split/src/moe_mma.cu
++++ b/engine/src/split/src/moe_mma.cu
+@@ -48,6 +48,8 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
+         case T_IQ3_S: mma_launch<T_IQ3_S>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         case T_IQ3_XXS: mma_launch<T_IQ3_XXS>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         case T_IQ2_S: mma_launch<T_IQ2_S>(w, jobs, njobs, njobs_cap, x, out, s); break;
++        case T_Q5_0: mma_launch<T_Q5_0>(w, jobs, njobs, njobs_cap, x, out, s); break;
++        case T_IQ2_XXS: mma_launch<T_IQ2_XXS>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         default: throw std::runtime_error("moe_mma: expert type " + std::to_string(A.type) + " not handled");
+     }
+     ck_launch("moe_mma");
+diff --git a/engine/src/split/src/moe_mma_iq.cuh b/engine/src/split/src/moe_mma_iq.cuh
+index e27a6318d..cee6f8265 100644
+--- a/engine/src/split/src/moe_mma_iq.cuh
++++ b/engine/src/split/src/moe_mma_iq.cuh
+@@ -1,5 +1,5 @@
+ // The prompt path's weight tiles (moe_mma.cuh) for the 4-bit codebook and i-quant routed experts of the IQ3_S set: Q4_0 (what the Q2_0
+-// experts are repacked to at load, tensor_convert.hpp), IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS and IQ2_S. Each value is ggml's own dequantization
++// experts are repacked to at load, tensor_convert.hpp), IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, and Q5_0 and IQ2_XXS (Unsloth's UD sets). Each value is ggml's own dequantization
+ // (ggml-cuda/dequantize.cuh dequantize_*: the f32 product d * scale * grid * sign) rounded once to f16, so the f16 operands are the ones
+ // llama.cpp's cuBLAS path would have made. A thread takes one 32-value sub-block of a row per k-step (MM_TPR = 2 of them side by side
+ // in the step's 64 columns) like the Q5_1 and Q8_0 tiles; the 256-value types find theirs at (k0 % 256) / 32 + u in the block.
+@@ -62,6 +62,42 @@ struct MmTile4 {
+     }
+ };
+ template <> struct MmTile<T_Q4_0> : MmTile4<false> {};
++
++// Q5_0 (the routed down experts of some layers of Unsloth's UD-IQ4_XS, UD-Q3_K_XL, UD-Q2_K_XL and UD-IQ2_XS): 22 bytes = d, qh[4], qs[16];
++// value (nibble | qh bit << 4) - 16, times d (ggml dequantize_q5_0): byte l holds values l (low nibble, qh bit l) and l + 16 (high, qh bit l + 16)
++template <> struct MmTile<T_Q5_0> {
++    uint16_t v[11];
++    bool live, item;
++    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
++        item = u * 32 < kc;
++        live = item && row < nrows;
++        if (live) {
++            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 32 + u) * 22;
++#pragma unroll
++            for (int l = 0; l < 11; ++l) v[l] = (uint16_t) mq_ld16(b + 2 * l);
++        }
++    }
++    __device__ __forceinline__ void put(int, int, __half* sw) const {
++        if (!item) return;
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
++        if (!live) {
++            mq_zero32(sw + r * MM_LD + u * 32);
++            return;
++        }
++        const float d = mq_half(v[0]);
++        const uint32_t qh = (uint32_t) v[1] | ((uint32_t) v[2] << 16);
++        float f[32];
++#pragma unroll
++        for (int l = 0; l < 16; ++l) {
++            const uint32_t q = (v[3 + l / 2] >> (8 * (l % 2))) & 0xFF;
++            const int lo = (int) ((q & 0xF) | (((qh >> l) & 1) << 4)), hi = (int) ((q >> 4) | (((qh >> (l + 16)) & 1) << 4));
++            f[l] = d * (float) (lo - 16);
++            f[l + 16] = d * (float) (hi - 16);
++        }
++        mq_put32(sw + r * MM_LD + u * 32, f);
++    }
++};
+ template <> struct MmTile<T_IQ4_NL> : MmTile4<true> {};
+ 
+ // IQ4_XS: 136 bytes = d (f16), scales_h (u16), scales_l[4], qs[128]; sub-block ib has 16 qs bytes at 8 + 16 ib and a 6-bit scale
+@@ -189,6 +225,45 @@ template <> struct MmTile<T_IQ3_XXS> {
+     }
+ };
+ 
++// IQ2_XXS (routed gate|up experts of some layers of Unsloth's UD-Q2_0, UD-IQ2_XS and UD-Q2_K_XL): 66 bytes = d, qs[32] as u16; sub-block ib
++// is 8 bytes at 2 + 8 ib: four 8-bit grid indices (8 values each), then a u32 of four 7-bit sign codes and a 4-bit scale at the top
++// (ggml dequantize_iq2_xxs: d (0.5 + s) / 4)
++template <> struct MmTile<T_IQ2_XXS> {
++    uint32_t dq, g, aux;
++    int ib;
++    bool live, item;
++    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
++        item = u * 32 < kc;
++        live = item && row < nrows;
++        ib = (k0 % 256) / 32 + u;
++        if (live) {
++            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 66;
++            dq = mq_ld16(b);
++            g = mq_ld32(b + 2 + 8 * ib);
++            aux = mq_ld32(b + 6 + 8 * ib);
++        }
++    }
++    __device__ __forceinline__ void put(int, int, __half* sw) const {
++        if (!item) return;
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
++        if (!live) {
++            mq_zero32(sw + r * MM_LD + u * 32);
++            return;
++        }
++        const float d = mq_half(dq) * (0.5f + (float) (aux >> 28)) * 0.25f;
++        float f[32];
++#pragma unroll
++        for (int il = 0; il < 4; ++il) {
++            const uint64_t grid = iq2xxs_grid[(g >> (8 * il)) & 0xFF];
++            const uint32_t sb = ksigns_iq2xs[(aux >> (7 * il)) & 127];
++            mq_signed4(f + 8 * il, (uint32_t) grid, d, sb, 0);
++            mq_signed4(f + 8 * il + 4, (uint32_t) (grid >> 32), d, sb, 4);
++        }
++        mq_put32(sw + r * MM_LD + u * 32, f);
++    }
++};
++
+ // IQ2_S: 82 bytes = d, qs[32] (grid index low bytes, 4 per sub-block), signs[32] (4 per sub-block), qh[8], scales[8]; 10-bit grid index of 8 values
+ template <> struct MmTile<T_IQ2_S> {
+     uint32_t dq, qs, sg, qh, sc;
+diff --git a/engine/src/split/src/qdot.cuh b/engine/src/split/src/qdot.cuh
+index 2bbd2dc08..8a74964d4 100644
+--- a/engine/src/split/src/qdot.cuh
++++ b/engine/src/split/src/qdot.cuh
+@@ -94,6 +94,7 @@ static __device__ __forceinline__ int qd_vsubss4(const int a, const int b) {
+ // ---------------------------------------------------------------- the formats' block constants (ggml common.cuh ggml_cuda_type_traits)
+ template <GgmlType T> struct qtraits;
+ template <> struct qtraits<T_Q4_0>    { static constexpr int qk = QK4_0;  static constexpr int qi = QI4_0; };
++template <> struct qtraits<T_Q5_0>    { static constexpr int qk = QK5_0;  static constexpr int qi = QI5_0; };
+ template <> struct qtraits<T_Q5_1>    { static constexpr int qk = QK5_1;  static constexpr int qi = QI5_1; };
+ template <> struct qtraits<T_Q8_0>    { static constexpr int qk = QK8_0;  static constexpr int qi = QI8_0; };
+ template <> struct qtraits<T_Q4_K>    { static constexpr int qk = QK_K;   static constexpr int qi = QI4_K; };
+@@ -104,10 +105,11 @@ template <> struct qtraits<T_IQ4_XS>  { static constexpr int qk = QK_K;   static
+ template <> struct qtraits<T_IQ3_S>   { static constexpr int qk = QK_K;   static constexpr int qi = QI3_S; };
+ template <> struct qtraits<T_IQ3_XXS> { static constexpr int qk = QK_K;   static constexpr int qi = QI3_XXS; };
+ template <> struct qtraits<T_IQ2_S>   { static constexpr int qk = QK_K;   static constexpr int qi = QI2_S; };
++template <> struct qtraits<T_IQ2_XXS> { static constexpr int qk = QK_K;   static constexpr int qi = QI2_XXS; };
+ 
+ // VDR = vec dot ratio: contiguous ints one thread handles per call in the decode (MMVQ) kernels
+ constexpr int VDR_Q4_0 = 2, VDR_Q5_1 = 2, VDR_Q8_0 = 2, VDR_Q4_K = 2, VDR_Q5_K = 2, VDR_Q6_K = 1, VDR_IQ4_NL = 2, VDR_IQ4_XS = 4,
+-              VDR_IQ3_S = 2, VDR_IQ3_XXS = 2, VDR_IQ2_S = 2;
++              VDR_IQ3_S = 2, VDR_IQ3_XXS = 2, VDR_IQ2_S = 2, VDR_Q5_0 = 2, VDR_IQ2_XXS = 2;
+ 
+ // ---------------------------------------------------------------- helpers (vecdotq.cuh)
+ static __device__ __forceinline__ int get_int_b2(const void * x, const int & i32) {
+@@ -190,6 +192,36 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_0_q8_1_imp
+     return d4 * (sumi * ds8f.x - (8*vdr/QI4_0) * ds8f.y);
+ }
+ 
++// Q5_0 (the routed down experts of some layers in Unsloth's UD-IQ4_XS, UD-Q3_K_XL, UD-Q2_K_XL and UD-IQ2_XS files): ggml's
++// vec_dot_q5_0_q8_1_impl as it is (vecdotq.cuh, same pin; ggml_cuda_dp4a -> qd_dp4a).
++template <int vdr> static __device__ __forceinline__ float vec_dot_q5_0_q8_1_impl(
++    const int * vl, const int * vh, const int * u, const float & d5, const half2 & ds8) {
++
++    int sumi = 0;
++
++#pragma unroll
++    for (int i = 0; i < vdr; ++i) {
++        int vi0 = (vl[i] >>  0) & 0x0F0F0F0F; // lower 4 qs bits, still need qh as 5th bits
++        vi0    |= (vh[i] <<  4) & 0x00000010; // 0 ->  4
++        vi0    |= (vh[i] << 11) & 0x00001000; // 1 -> 12
++        vi0    |= (vh[i] << 18) & 0x00100000; // 2 -> 20
++        vi0    |= (vh[i] << 25) & 0x10000000; // 3 -> 28
++        sumi = qd_dp4a(vi0, u[2*i+0], sumi); // SIMD dot product of quantized values
++
++        int vi1 = (vl[i] >>  4) & 0x0F0F0F0F; // upper 4 qs bits, still need qh as 5th bits
++        vi1    |= (vh[i] >> 12) & 0x00000010; // 16 ->  4
++        vi1    |= (vh[i] >>  5) & 0x00001000; // 17 -> 12
++        vi1    |= (vh[i] <<  2) & 0x00100000; // 18 -> 20
++        vi1    |= (vh[i] <<  9) & 0x10000000; // 19 -> 28
++        sumi = qd_dp4a(vi1, u[2*i+1], sumi); // SIMD dot product of quantized values
++    }
++
++    const float2 ds8f = __half22float2(ds8);
++
++    // second part effectively subtracts 16 from each quant value
++    return d5 * (sumi * ds8f.x - (16*vdr/QI5_0) * ds8f.y);
++}
++
+ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_impl(
+     const int * vl, const int * vh, const int * u, const half2 & dm5, const half2 & ds8) {
+ 
+@@ -336,6 +368,26 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
+     return fnx::vec_dot_q4_0_q8_1_impl<VDR_Q4_0>(v, u, bq4_0->d, bq8_1->ds);
+ }
+ 
++static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
++    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
++
++    const block_q5_0 * bq5_0 = (const block_q5_0 *) vbq + kbx;
++
++    int vl[VDR_Q5_0];
++    int vh[VDR_Q5_0];
++    int  u[2*VDR_Q5_0];
++
++#pragma unroll
++    for (int i = 0; i < VDR_Q5_0; ++i) {
++        vl[i]    = get_int_b2(bq5_0->qs, iqs + i);
++        vh[i]    = get_int_b2(bq5_0->qh, 0) >> (4 * (iqs + i));
++        u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
++        u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI5_0);
++    }
++
++    return fnx::vec_dot_q5_0_q8_1_impl<VDR_Q5_0>(vl, vh, u, __half2float(bq5_0->d), bq8_1->ds);
++}
++
+ static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
+     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+ 
+@@ -542,6 +594,40 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
+     return d * sumi;
+ }
+ 
++// IQ2_XXS (routed gate|up experts of some layers in Unsloth's UD-Q2_0, UD-IQ2_XS and UD-Q2_K_XL files): ggml's vec_dot_iq2_xxs_q8_1
++// (vecdotq.cuh; ggml_cuda_dp4a -> qd_dp4a). CUDA only, like the other i-quant dots here.
++static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
++    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
++
++    const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vbq + kbx;
++
++    const int q2 = get_int_b2(bq2->qs, iqs);
++    const uint8_t * aux8 = (const uint8_t *) &q2;
++    const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
++
++    int sumi = 0;
++#pragma unroll
++    for (int k0 = 0; k0 < 8; k0 += 2) {
++        const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[k0/2]];
++        const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
++
++        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
++        const int grid0 = __vsub4(grid_pos.x ^ signs0, signs0);
++        const int u0 = get_int_b4(bq8_1[iqs/2].qs, k0 + 0);
++        sumi = qd_dp4a(grid0, u0, sumi);
++
++        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
++        const int grid1 = __vsub4(grid_pos.y ^ signs1, signs1);
++        const int u1 = get_int_b4(bq8_1[iqs/2].qs, k0 + 1);
++        sumi = qd_dp4a(grid1, u1, sumi);
++    }
++
++    const int ls = aux32 >> 27 | 1; // (scale * 2 + 1)
++    sumi = sumi * ls / 8;           // (sumi * scale + sumi / 2) / 4
++    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
++    return d * sumi;
++}
++
+ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
+     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+ 
+-- 
+2.53.0
+

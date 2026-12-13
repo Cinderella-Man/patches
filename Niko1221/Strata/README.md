@@ -1,0 +1,100 @@
+# Strata patches
+
+**What you get:** Qwen3.8-Flash-Next on two or more NVIDIA cards with Strata's all-cards split engine (every card
+computes a share of every layer, so all of them work on every token), faster and with more models:
+
+- **Unsloth's smaller quants run on it at all.** Strata v0.2.30's split engine refuses Unsloth's UD-IQ4_XS, UD-Q3_K_XL,
+  UD-Q2_K_XL, UD-IQ2_XS and UD-Q2_0 files ("does not read this model's routed experts"); with 0008 they load, and
+  0009 keeps UD-Q2_0's 2-bit experts at 2.5 bits instead of 4.5 (about 8 GB less VRAM).
+- **Prompts read 25-45 % faster** when the cards exchange their partial sums through NCCL (0001) instead of Strata's own
+  exchange through system RAM: on three RTX 3090s an 8K prompt reads at about 3,500 tokens/s instead of 2,450.
+- **Generation about 7 % faster** when your driver lets the cards write into each other's memory (CUDA P2P): 0003 pushes
+  the decode sums straight into the other cards (the same answers, token for token).
+
+**For:** [Strata](https://github.com/Niko1221/Strata) on Linux with two or more identical NVIDIA cards (one architecture),
+running Qwen3.8-Flash-Next with the all-cards split engine (`strata-split-N`), the whole model in the cards' memory or
+nearly so.
+
+**Needs:**
+- Strata built from source (a git checkout, the CUDA toolkit 13.x, CMake and Ninja). Strata's packaged binaries do not
+  carry these patches.
+- 0001: an NCCL library (`libnccl.so.2`) on the library path: [NVIDIA's NCCL](https://github.com/NVIDIA/nccl), or the
+  [VRAMShare fork](https://github.com/Cinderella-Man/nccl-vramshare), which was about 10 % faster again here.
+- 0003: a driver that allows CUDA P2P between your cards (NVLink, workstation cards, or a P2P-enabled driver for
+  GeForce cards such as [this guide's](https://github.com/Cinderella-Man/how-to-enable-p2p-on-nvidia-gpus)). Without
+  it the engine says so in one line and keeps its usual exchange; nothing breaks.
+
+**Tested on:** Strata `v0.2.30` ([BASE](BASE)), its newest release on 2026-12-12, on three RTX 3090s.
+
+| Patch | What it does for you | Status |
+|---|---|---|
+| `0001-split-cuda-FNX_PF_NCCL-1-sums-the-prompt-chunks-...` | `FNX_PF_NCCL=1`: the prompt's partial sums go through NCCL (pull request Niko1221/Strata#7380) | stable |
+| `0002-tests-split-the-no-peer-call-checks-...` | Strata's own tests know the NCCL path | stable |
+| `0003-split-cuda-DSTRATA_SPLIT_CUDA_PEER-ON-builds-...` | a build with `PEER=1` pushes the decode sums into the other cards' memory over P2P, after a start check of every pair (pull request Niko1221/Strata#7554) | stable |
+| `0004-split-cuda-the-HOSTRING-start-line-...` | the start line says when the push is on | stable |
+| `0005-split-cuda-the-peer-probe-waits-...` | the start check no longer fails by chance (one start in five on some machines) | stable |
+| `0006-terminal-the-conversation-cache-budget-...` | Strata's server sizes its conversation cache right for models in several files (Niko1221/Strata#7579) | stable |
+| `0007-generate-the-prompt-chunk-RAM-guard-...` | Ubuntu's 7.0 kernels: Strata no longer counts 17 GiB of RAM it cannot pin (Niko1221/Strata#7589) | stable |
+| `0008-split-read-Unsloth-s-UD-IQ4_XS-...` | the split engine reads Unsloth's Q5_0 and IQ2_XXS experts: UD-IQ4_XS, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ2_XS and UD-Q2_0 load | new |
+| `0009-split-keep-Strata-s-Q2_0-routed-experts-...` | Strata's own 2-bit experts (in UD-Q2_0, UD-IQ2_XS, UD-Q2_K_XL, UD-IQ3_XXS) stay at 2.5 bits a value in VRAM instead of 4.5 | new |
+
+## Measured
+
+Three RTX 3090s (two on PCIe 4.0 x8 CPU lanes, one at x4 behind the X570 chipset, 250 W each), Ryzen 9 5900X, 121 GB
+of RAM, Ubuntu 26.04 with a P2P-enabled driver, Strata v0.2.30 with these patches (`strata-split-3`), Unsloth's v3.1
+GGUF files of Qwen3.8-Flash-Next, DFlash2 drafting, 256K context, greedy decoding of real text. Tokens per second; the
+engine's own timings, the same prompts for every row.
+
+| Unsloth quant (file size) | Needs | Prompt at 1K / 8K / 32K / 128K | Generation after it |
+|---|---|---|---|
+| UD-Q2_0 (70.5 GB) | 0008, 0009 | 2,268 / 3,642 / 3,589 / 3,410 | 276 / 234 / 196 / 173 |
+| UD-IQ2_XS (75.8 GB) | 0008 | 2,265 / 3,625 / 3,638 / 3,445 | 208 / 222 / 183 / 159 |
+| UD-IQ3_XXS (83.6 GB) | (loads without them) | 2,263 / 3,613 / 3,628 / 3,446 | 294 / 199 / 193 / 164 |
+
+UD-Q2_K_XL, UD-Q3_K_XL and UD-IQ4_XS load with 0008 and 0010 (UD-Q2_K_XL answered right; their speeds were not
+measured yet). Generation speed moves with how many drafted tokens the text accepts, so compare rows of one quant.
+
+What each part adds, UD-IQ3_XXS, prompt tokens per second at 8K / 32K and generation at 8K:
+
+| Setup | Prompt | Generation |
+|---|---|---|
+| Strata v0.2.30 as released (its own exchange through system RAM) | 2,443 / 2,461 | 198 |
+| 0001 with NVIDIA's NCCL 2.32.7 (through system RAM) | 3,189 / 3,231 (+31 %) | 189 |
+| 0001 with the VRAMShare NCCL fork | 3,532 / 3,555 (+45 %) | 196 |
+| the same without the peer push (0003, `FNX_PEER=0`) | 3,542 / 3,563 | 183 (-6.5 %) |
+| plus every expert in the cards' memory (`FNX_EXPERT_RAM_GIB=0`) | 3,600 / 3,621; 1K prompts 2,245 instead of 1,663 | 201 |
+
+What did not help on these cards: two cards instead of three (UD-Q2_0: prompts 7-17 % and generation 11-16 % slower),
+Strata's MTP draft layer instead of DFlash2 (prompts 35 % slower), `--spec 4` / `--spec 8`, `--lookup 0`, larger
+prompt chunks. **A model that does not fit in the cards' memory needs a lot of RAM**: the split engine then keeps a
+pinned copy of every expert in RAM beside its 29.5 GB Engram table, so UD-Q4_K_XL (82.5 GB of weights) needs about
+115 GB of pinned memory; on this 121 GB machine the attempt froze it. Keep the experts' size plus 30 GB well below
+your RAM.
+
+## Apply and build
+
+```bash
+git clone https://github.com/Niko1221/Strata && cd Strata && git switch -c patched v0.2.30
+/path/to/patches/Niko1221/Strata/apply.sh
+SRC=$PWD B=$PWD/build-split CUDA=/usr/local/cuda ARCH=86 CARDS="2 3" PEER=1 tools/packaging/build_split_cuda.sh
+```
+
+`ARCH` is your cards' compute capability (86 for RTX 30, 89 for RTX 40, 120 for RTX 50), `CARDS` the card counts to
+build, `PEER=1` the peer push (leave it out without a P2P driver). The script prints the engine's path:
+`build-split/src/split/strata-split-3` for three cards.
+
+## Run
+
+Strata's own launcher starts the split engine by itself only in the cases it knows (two RTX A6000 or RTX PRO 6000 cards).
+For other cards give Strata's server a run config that names the engine, as Strata's launcher writes one for a split run
+(`terminal/strata_control/split_engine.py`, `split_config`): `"exe"` the patched `strata-split-N`, `"args"` with
+`--native <the model's first .gguf>`, `"drafting"` and `"split_engine_note"`, and in `"env"`:
+
+| Setting | What it does |
+|---|---|
+| `FNX_PF_NCCL=1` | the prompt sums through NCCL (0001); put the folder of `libnccl.so.2` in the config's `"lib_dirs"` |
+| `FNX_EXPERT_RAM_GIB=0` | every expert in the cards' memory when the model fits: short prompts read up to a third faster; very long prompts (255K) about 7 % slower. Leave it out for a model that does not fit: the engine keeps the coldest experts in RAM by itself |
+| `CUDA_DEVICE_ORDER=PCI_BUS_ID` and a card order with the card on the slowest slot last | a card behind the chipset (PCIe x4) slows the others least as the last card |
+
+The engine's own log says which exchange it runs: `fnx: The prompt sums use NCCL (libnccl.so.2).` and
+`fnx: Peer push between the cards is on (...)`, or one line saying why not.

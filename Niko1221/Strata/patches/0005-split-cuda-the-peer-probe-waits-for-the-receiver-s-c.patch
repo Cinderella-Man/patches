@@ -1,0 +1,36 @@
+From a4be7c83af8186aa1743f3af4282b881ea63b583 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:35:39 +0100
+Subject: [PATCH 05/10] split(cuda): the peer probe waits for the receiver's
+ clearing before the sender stores
+
+cudaMemset is asynchronous to the host and nothing ordered the receiving card's clearing of the probe buffer before the
+sending card's kernel stores into it, so a clearing that ran late wiped the first words to land and the probe reported
+the pair as failing ("card 0 -> card 2: 18144 of 1048576 words arrived wrong"), leaving the host exchange for the run.
+On 3 x RTX 3090 (615.71.09 with P2P) that happened in 11 of 60 starts; with the clearing waited for (an LD_PRELOAD
+around cudaMemset), in 0 of 33. One cudaDeviceSynchronize on the receiving card after its allocations.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 181d329b45a81e8326e810d66bbc4ab7a6096d79)
+(cherry picked from commit 74f816108214e1e671833105e0f9b9f56c93a13d)
+---
+ engine/src/split/src/hip/peer_cuda.h | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/engine/src/split/src/hip/peer_cuda.h b/engine/src/split/src/hip/peer_cuda.h
+index b7657fb0d..d058baa38 100644
+--- a/engine/src/split/src/hip/peer_cuda.h
++++ b/engine/src/split/src/hip/peer_cuda.h
+@@ -106,6 +106,9 @@ inline bool peer_enable_and_probe(const std::vector<int>& devs, std::string& why
+                     cudaMalloc((void**) &bad_b, 4) != cudaSuccess || cudaMemset(bad_b, 0, 4) != cudaSuccess ||
+                     cudaMalloc((void**) &fb, 256) != cudaSuccess || cudaMemset(fb, 0, 256) != cudaSuccess ||
+                     cudaMalloc((void**) &okb, 4) != cudaSuccess || cudaMemset(okb, 0, 4) != cudaSuccess) { cudaGetLastError(); fail("allocation on the receiving card"); break; }
++                // cudaMemset returns before the clearing is done, and the sender's stores are not ordered after it: wait here, or a late clearing wipes the
++                // first words to land and the pair fails (3 x RTX 3090: 11 of 60 starts fell back to the host exchange, 0 of 33 once the clearing was waited for)
++                if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); fail("clearing the receiving card's buffers"); break; }
+                 if (cudaSetDevice(a) != cudaSuccess) { fail("set device"); break; }
+                 if (cudaMalloc((void**) &bad_a, 4) != cudaSuccess || cudaMemset(bad_a, 0, 4) != cudaSuccess ||
+                     cudaMalloc((void**) &fa, 256) != cudaSuccess || cudaMemset(fa, 0, 256) != cudaSuccess ||
+-- 
+2.53.0
+

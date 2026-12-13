@@ -1,0 +1,36 @@
+From 292e22fea6e271a18adb4cba8ffd2acd2d31e760 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:00:56 +0100
+Subject: [PATCH 02/10] tests(split): the no-peer-call checks match again
+
+The CUDA and HIP peer-call patterns in NoPeerAccess began and ended with a backspace byte (0x08) where \b was
+meant (since #7134), so test_no_cuda_peer_call_in_the_engine_sources and
+test_hip_peer_calls_only_in_the_one_probed_file could not match anything. With \b they search again and pass:
+no CUDA peer call under src/split, HIP peer calls only in hip/peer.h.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 8264401ba2e4ed58ead5bb228d567b33508f8152)
+---
+ terminal/tests/split/test_split_engine.py | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/terminal/tests/split/test_split_engine.py b/terminal/tests/split/test_split_engine.py
+index 30618aa13..e960c93b7 100644
+--- a/terminal/tests/split/test_split_engine.py
++++ b/terminal/tests/split/test_split_engine.py
+@@ -719,9 +719,9 @@ class NoPeerAccess(unittest.TestCase):
+     after a start probe of every directed pair, and FNX_PEER=0 forces the host exchange). The built NVIDIA engine is also checked with nm in
+     packaging/build_split_cuda.sh."""
+ 
+-    FORBIDDEN = re.compile(r"(cudaDeviceEnablePeerAccess|cudaDeviceDisablePeerAccess|cuCtxEnablePeerAccess|cudaMemcpyPeer(?:Async)?|"
+-                           r"cudaMemcpy3DPeer(?:Async)?|cuMemcpyPeer(?:Async)?|cuMemcpy3DPeer(?:Async)?)")
+-    FORBIDDEN_HIP = re.compile(r"(hipDeviceEnablePeerAccess|hipDeviceDisablePeerAccess|hipMemcpyPeer(?:Async)?|hipMemcpy3DPeer(?:Async)?|hipCtxEnablePeerAccess)")
++    FORBIDDEN = re.compile(r"\b(cudaDeviceEnablePeerAccess|cudaDeviceDisablePeerAccess|cuCtxEnablePeerAccess|cudaMemcpyPeer(?:Async)?|"
++                           r"cudaMemcpy3DPeer(?:Async)?|cuMemcpyPeer(?:Async)?|cuMemcpy3DPeer(?:Async)?)\b")
++    FORBIDDEN_HIP = re.compile(r"\b(hipDeviceEnablePeerAccess|hipDeviceDisablePeerAccess|hipMemcpyPeer(?:Async)?|hipMemcpy3DPeer(?:Async)?|hipCtxEnablePeerAccess)\b")
+     HIP_PEER_FILE = "src/split/src/hip/peer.h"
+ 
+     def _code_lines(self):
+-- 
+2.53.0
+

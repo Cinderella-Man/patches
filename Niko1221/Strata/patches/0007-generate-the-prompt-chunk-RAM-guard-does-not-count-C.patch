@@ -1,0 +1,242 @@
+From 02040266a0416eeb5d48d5d4ea6cba98ae992fdd Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 21:08:53 +0100
+Subject: [PATCH 07/10] generate: the prompt-chunk RAM guard does not count CMA
+ pages
+
+What a bigger prompt chunk adds is pinned (the stages' hand-off and PLE row buffers are cudaHostAlloc'd, the lent slots' experts
+sit in pinned RAM), and a long-term pin never stays on a CMA page, but the #2090 guard compared its estimate with MemAvailable,
+which counts the CMA pages that are free and the page cache in them. Kexec HandOver's scratch memory comes back to the kernel as
+such pages with meminfo's CmaTotal at 0 (Ubuntu's 7.0.0-44 kernel on a 121 GiB PC: 17.4 GiB in /proc/zoneinfo's per-zone `cma`).
+There, on three RTX 3090s with a 91.6 GiB expert arena, the guard saw about 19 GiB available and let STRATA_SPLIT_CHUNK16K=1 take
+32768; the start ran the memory that can be pinned out: a global OOM with 15 GiB of CMA pages free, and once a stalled machine.
+
+The guard now takes at most MemAvailable less every CMA page (a cgroup's room or --memory-limit-mib still win when smaller), and
+its step-down line says how much was in CMA pages. The same start now stays at 8192 and serves. Without CMA pages the figure, and
+every decision, is the one before. cma_total_bytes() reads the zones' `cma` lines (or CmaTotal when larger; no file: 0);
+prefill_pinnable_mib() is the pure rule, pinned in gfx12_extra_test and conversation_memory_test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 12c04f4872ca10ca9ff4aaaab8c6aeee06210ae6)
+---
+ docs/DETAILS.md                               |  4 +-
+ .../strata/core/conversation_memory.hpp       |  9 +++++
+ engine/include/strata/core/gfx12_chunk.hpp    | 16 ++++++++
+ engine/src/core/conversation_memory.cpp       | 38 +++++++++++++++++++
+ engine/src/core/conversation_memory_test.cpp  | 10 +++++
+ engine/src/core/gfx12_extra_test.cpp          | 19 ++++++++++
+ engine/src/program/generate.cpp               | 17 +++++++--
+ 7 files changed, 108 insertions(+), 5 deletions(-)
+
+diff --git a/docs/DETAILS.md b/docs/DETAILS.md
+index 242f54be0..16300569c 100644
+--- a/docs/DETAILS.md
++++ b/docs/DETAILS.md
+@@ -1536,7 +1536,9 @@ A prompt chunk above 8192 (`--prefill auto:16384` or `auto:32768`) changes the r
+ about 1e-4 on plain prompts, UD-Q4_K_XL on an A6000). A bare `--prefill auto` takes a 32768-token ceiling on one NVIDIA card of compute
+ capability 8.0 or up (an A6000 that streams half of UD-Q4_K_XL's experts: 20K prompt +43%, 32K +22%, 64K +21%; a card that holds every
+ expert: flat). The expert cache still lends the prompt only what it can spare (the chunk shrinks on a small card), the RAM guard steps the
+-ceiling 32768 -> 16384 -> 8192 when the RAM available does not cover the extra loan, and a layer split keeps 8192. `STRATA_NV_CHUNK=0`
++ceiling 32768 -> 16384 -> 8192 when the RAM available does not cover the extra loan (CMA pages are not counted: pinned memory cannot
++use them, and Kexec HandOver's scratch memory is such pages on Ubuntu's 7.0 kernels, 17.4 GiB of a 121 GiB PC), and a layer split
++keeps 8192. `STRATA_NV_CHUNK=0`
+ or `STRATA_DEFAULTS=026` keep 8192 (`STRATA_NV_CHUNK=16` keeps 16384); `--prefill N`, `auto:N` and `STRATA_PREFILL_AUTO_MAX` are
+ never changed. `STRATA_ROUTE_PRIOR` raises KL and is an opt-in again in 0.2.8 (0.2.7 set 1.5 by itself on a discrete NVIDIA card of 13 GiB or less, and the owner took that back on 2026-10-29 because of repetition loops and weaker results in long agent sessions, #4402). `STRATA_ROUTE_PRIOR=1.5` on an RTX 3060 12 GB: story +15%, code +37%, 80 tasks with no copy or code errors, but 4.5 of 10 agent tasks against 5.6 with it off.
+ 
+diff --git a/engine/include/strata/core/conversation_memory.hpp b/engine/include/strata/core/conversation_memory.hpp
+index 7deb8cd68..cccee62c9 100644
+--- a/engine/include/strata/core/conversation_memory.hpp
++++ b/engine/include/strata/core/conversation_memory.hpp
+@@ -67,6 +67,15 @@ uint64_t zfs_arc_reclaimable_from_text(const std::string& arcstats);
+ /// The same from the file (`path`; absent = no ZFS = 0).  Linux only; elsewhere 0.
+ uint64_t zfs_arc_reclaimable_bytes(const std::string& path = "/proc/spl/kstat/zfs/arcstats");
+ 
++/// The RAM in CMA pages, in pages, from a /proc/zoneinfo text: the sum of every zone's `cma` line.  Only movable allocations may
++/// use those pages (free, or holding page cache: MemAvailable counts both), so a long-term pin (cudaHostAlloc, cudaHostRegister)
++/// cannot.  Kexec HandOver's scratch memory is such pages while meminfo's CmaTotal stays 0 (strata/core/gfx12_chunk.hpp
++/// prefill_pinnable_mib).  0 when no zone has the line (a kernel without CMA) or one is malformed.
++uint64_t cma_pages_from_zoneinfo(std::istream& zoneinfo);
++/// The same in bytes from the files: the zones' pages times the page size, or meminfo's CmaTotal when that is larger (absent
++/// files = 0: not Linux).
++uint64_t cma_total_bytes(const std::string& zoneinfo_path = "/proc/zoneinfo", const std::string& meminfo_path = "/proc/meminfo");
++
+ /// One group's reclaimable file cache from its memory.stat text (v2 names, or v1's total_* names), each less the dirty
+ /// and writeback pages and never more than `current`:
+ ///   inactive  inactive_file (the rule outside containers, and the earlier rule everywhere);
+diff --git a/engine/include/strata/core/gfx12_chunk.hpp b/engine/include/strata/core/gfx12_chunk.hpp
+index 5ad3ac25a..679bcc69c 100644
+--- a/engine/include/strata/core/gfx12_chunk.hpp
++++ b/engine/include/strata/core/gfx12_chunk.hpp
+@@ -44,4 +44,20 @@ inline uint64_t prefill_loan_ram_mib(uint64_t extra_mib, bool resident_cpu_exper
+     return resident_cpu_experts ? extra_mib : extra_mib / 2;
+ }
+ 
++/// The RAM (MiB) the #2090 guard compares its estimate with.  What a bigger chunk adds is pinned (the stages' hand-off and PLE row
++/// buffers are cudaHostAlloc'd, the lent slots' experts sit in pinned RAM), and a long-term pin never stays on a CMA page (the kernel
++/// moves the page out first), but MemAvailable counts the CMA pages that are free and the page cache that sits in them.  Kexec
++/// HandOver's scratch memory comes back to the kernel as such pages without any CMA area (CmaTotal 0, on by default in Ubuntu's 7.0
++/// kernels; /proc/zoneinfo's per-zone `cma` counts them): 17.4 GiB of a 121 GiB PC, where the guard saw 18 GiB available after the
++/// expert arena and a 32768 chunk on a three-card split ran the rest out (a global OOM with 15 GiB of CMA pages free).  So the figure
++/// is `avail_mib` (the sample's smallest term: MemAvailable, a cgroup's room or the operator's cap), at most MemAvailable less every
++/// CMA page: a floor where other programs' anonymous memory sits in CMA pages, the side to err on for a guard that only decides
++/// whether to go above 8192.  No CMA pages: `avail_mib` as before.  `mem_available_mib` 0 (unknown) stands for `avail_mib`.
++inline uint64_t prefill_pinnable_mib(uint64_t avail_mib, uint64_t mem_available_mib, uint64_t cma_mib) noexcept {
++    if (cma_mib == 0) return avail_mib;
++    const uint64_t base = mem_available_mib > 0 ? mem_available_mib : avail_mib;
++    const uint64_t pinnable = base > cma_mib ? base - cma_mib : 0;
++    return pinnable < avail_mib ? pinnable : avail_mib;
++}
++
+ }  // namespace strata::core
+diff --git a/engine/src/core/conversation_memory.cpp b/engine/src/core/conversation_memory.cpp
+index 1e3996726..ffe460506 100644
+--- a/engine/src/core/conversation_memory.cpp
++++ b/engine/src/core/conversation_memory.cpp
+@@ -27,6 +27,9 @@
+ #include <mach/mach.h>
+ #include <sys/sysctl.h>
+ #endif
++#if defined(__linux__)
++#include <unistd.h>   // sysconf(_SC_PAGESIZE): cma_total_bytes
++#endif
+ 
+ namespace strata::core {
+ 
+@@ -372,6 +375,41 @@ std::optional<uint64_t> conversation_mem_available(std::istream& meminfo) {
+     return meminfo_kb_bytes(meminfo, "MemAvailable:");
+ }
+ 
++uint64_t cma_pages_from_zoneinfo(std::istream& zoneinfo) {
++    uint64_t pages = 0;
++    std::string line;
++    while (std::getline(zoneinfo, line)) {
++        std::istringstream fields(line);
++        std::string key, value, extra;
++        if (!(fields >> key) || key != "cma") continue;
++        uint64_t n = 0;
++        if (!(fields >> value) || (fields >> extra)) return 0;
++        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), n);
++        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || n > std::numeric_limits<uint64_t>::max() - pages)
++            return 0;
++        pages += n;
++    }
++    return pages;
++}
++
++uint64_t cma_total_bytes(const std::string& zoneinfo_path, const std::string& meminfo_path) {
++    // read on every system, like the ZFS figure: only Linux has the files (none: 0)
++    uint64_t bytes = 0;
++    if (std::ifstream zi(zoneinfo_path); zi) {
++#if defined(__linux__)
++        const long page = sysconf(_SC_PAGESIZE);
++        const uint64_t page_bytes = page > 0 ? (uint64_t) page : 4096;
++#else
++        const uint64_t page_bytes = 4096;
++#endif
++        const uint64_t pages = cma_pages_from_zoneinfo(zi);
++        bytes = pages > std::numeric_limits<uint64_t>::max() / page_bytes ? 0 : pages * page_bytes;
++    }
++    if (std::ifstream mi(meminfo_path); mi)
++        bytes = std::max<uint64_t>(bytes, meminfo_kb_bytes(mi, "CmaTotal:").value_or(0));
++    return bytes;
++}
++
+ void set_memory_limit_bytes(uint64_t bytes) { g_memory_limit_bytes.store(bytes, std::memory_order_relaxed); }
+ uint64_t memory_limit_bytes() { return g_memory_limit_bytes.load(std::memory_order_relaxed); }
+ 
+diff --git a/engine/src/core/conversation_memory_test.cpp b/engine/src/core/conversation_memory_test.cpp
+index c203402c2..f8b1199b5 100644
+--- a/engine/src/core/conversation_memory_test.cpp
++++ b/engine/src/core/conversation_memory_test.cpp
+@@ -139,6 +139,16 @@ int main() {
+     std::istringstream broken("MemAvailable: 123 kB\n");
+     broken.setstate(std::ios::badbit);
+     check(!conversation_mem_available(broken), "I/O failure declines admission");
++    // CMA pages per zone (Kexec HandOver's scratch on Ubuntu's 7.0 kernels: meminfo's CmaTotal 0, the zones 17.4 GiB on a 121 GiB PC)
++    std::istringstream kho("Node 0, zone    DMA32\n  pages free     681679\n        managed  684277\n        cma      209408\n"
++                           "    nr_free_cma  209408\nNode 0, zone   Normal\n  pages free     30367181\n        cma      4357632\n"
++                           "    nr_free_cma  4243026\n");
++    check(cma_pages_from_zoneinfo(kho) == 209408ULL + 4357632ULL, "every zone's cma pages are summed (nr_free_cma is not)");
++    std::istringstream no_cma("Node 0, zone   Normal\n  pages free     30367181\n        managed  31152435\n");
++    check(cma_pages_from_zoneinfo(no_cma) == 0, "no cma line (a kernel without CMA): 0");
++    std::istringstream bad_cma("        cma      12x\n");
++    check(cma_pages_from_zoneinfo(bad_cma) == 0, "a malformed cma line: 0");
++    check(cma_total_bytes("/no/such/zoneinfo", "/no/such/meminfo") == 0, "no files (not Linux): 0");
+     check(!conversation_memory_admit({}, 0, 0), "unknown fails closed even with zero floor");
+     check(conversation_memory_admit(100, 40, 60), "exact allocation plus floor fits");
+     check(!conversation_memory_admit(99, 40, 60), "one byte below required memory rejected");
+diff --git a/engine/src/core/gfx12_extra_test.cpp b/engine/src/core/gfx12_extra_test.cpp
+index 2270224ad..42ea378d3 100644
+--- a/engine/src/core/gfx12_extra_test.cpp
++++ b/engine/src/core/gfx12_extra_test.cpp
+@@ -124,6 +124,25 @@ int main() {
+     // the report's host (7,830 MiB available, 0 MiB pinned, reserve 3,072): 32768 needs 4,685 + 3,072 = 7,757 and fits; with the old full count 12,443 it stepped down twice
+     CHECK(7830 >= prefill_loan_ram_mib(9371, false) + prefill_ram_reserve_mib(nullptr, false));
+     CHECK(7830 < 9371 + prefill_ram_reserve_mib(nullptr, false));
++    // the RAM the guard compares with: no free CMA pages -> the sample as before (bit for bit)
++    CHECK(prefill_pinnable_mib(18600, 18600, 0) == 18600);
++    CHECK(prefill_pinnable_mib(0, 0, 0) == 0);
++    // Kexec HandOver's scratch as CMA pages (three RTX 3090, a 121 GiB PC after its 91.6 GiB expert arena): 18,600 MiB
++    // available, 17,836 MiB of CMA pages (free or holding page cache) -> 764 can be pinned; a 32768 chunk (3,840 + the 3,072
++    // reserve) and 16384 (1,266 + 3,072) no longer fit, 8192 stays
++    CHECK(prefill_pinnable_mib(18600, 18600, 17836) == 764);
++    CHECK(prefill_pinnable_mib(18600, 18600, 17836) < prefill_loan_ram_mib(7680, false) + prefill_ram_reserve_mib(nullptr, false));
++    CHECK(prefill_pinnable_mib(18600, 18600, 17836) < prefill_loan_ram_mib(2532, false) + prefill_ram_reserve_mib(nullptr, false));
++    // a big PC with the same scratch still goes above 8192: 60 GiB available, 17,836 MiB CMA -> 43,604 pinnable
++    CHECK(prefill_pinnable_mib(61440, 61440, 17836) == 43604);
++    CHECK(prefill_pinnable_mib(61440, 61440, 17836) >= prefill_loan_ram_mib(7680, false) + prefill_ram_reserve_mib(nullptr, false));
++    // a cgroup or the operator's cap below that: the smaller term stays
++    CHECK(prefill_pinnable_mib(500, 18600, 17836) == 500);
++    CHECK(prefill_pinnable_mib(5000, 18600, 15900) == 2700);
++    // more CMA than available: nothing to pin, no underflow
++    CHECK(prefill_pinnable_mib(10000, 10000, 12000) == 0);
++    // MemAvailable unknown (0): the sample itself stands for it
++    CHECK(prefill_pinnable_mib(18600, 0, 15900) == 2700);
+     if (fails == 0) std::printf("gfx12_extra_test: OK\n");
+     return fails == 0 ? 0 : 1;
+ }
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 9f06c01b5..03d0d2420 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -12290,7 +12290,11 @@ int main(int argc, char** argv) {
+         const uint64_t extra_mib = strata::core::prefill_loan_ram_mib(
+             ((uint64_t) extra_slots * strata::kernels::cpu::expert_layout().max_blob) >> 20, o.resident_cpu_experts);   // #6687: half without pinned experts
+         const auto hm = strata::core::sample_host_memory();   // the cgroup / --memory-limit-mib cap counts too
+-        const uint64_t avail_mib = hm ? hm->available >> 20 : mem_sample().avail_mib;
++        const uint64_t seen_mib = hm ? hm->available >> 20 : mem_sample().avail_mib;
++        // what a bigger chunk adds is pinned, and pinned memory cannot use the CMA pages MemAvailable counts (Kexec HandOver's
++        // scratch memory on Ubuntu's 7.0 kernels: gfx12_chunk.hpp prefill_pinnable_mib); without CMA pages, seen_mib
++        const uint64_t cma_mib = strata::core::cma_total_bytes() >> 20;
++        const uint64_t avail_mib = strata::core::prefill_pinnable_mib(seen_mib, hm ? hm->mem_available >> 20 : 0, cma_mib);
+         // --resident-experts pins its RAM copy after this point, and that copy also holds the lent slots' experts: what
+         // has to fit is every expert the cache does not hold plus the 16384 loan (R9700 IQ3_XXS: 23.35 GiB at 16384)
+         uint64_t pin_mib = 0;
+@@ -12302,16 +12306,21 @@ int main(int argc, char** argv) {
+         }
+         const uint64_t ram_reserve_mib = strata::core::prefill_ram_reserve_mib(
+             std::getenv("STRATA_PREFILL_RAM_RESERVE_MIB"), o.resident_cpu_experts);
+-        if (avail_mib > 0 && avail_mib < pin_mib + extra_mib + ram_reserve_mib && !(force16 != nullptr && std::strcmp(force16, "1") == 0)) {
++        if (seen_mib > 0 && avail_mib < pin_mib + extra_mib + ram_reserve_mib && !(force16 != nullptr && std::strcmp(force16, "1") == 0)) {
+             const int64_t next = strata::core::gfx12_chunk_step_down(cand);
+             auto_ceiling = std::min<int64_t>(auto_ceiling, next);
+             o.prefill_auto_max = std::min<int64_t>(o.prefill_auto_max, next);
+             o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, next);
++            char cma_note[160] = "";
++            if (avail_mib < seen_mib)
++                std::snprintf(cma_note, sizeof cma_note, " (%llu MiB more is in CMA pages, which pinned memory cannot use)",
++                              (unsigned long long) (seen_mib - avail_mib));
+             std::fprintf(stderr, "strata generate: %s: prompt chunks stay at %lld: %lld would lend %lld more cache slots "
+-                                 "(%llu MiB more held in RAM during a prompt), and %llu MiB of RAM is available for %llu MiB "
++                                 "(%llu MiB more held in RAM during a prompt), and %llu MiB of RAM is available%s for %llu MiB "
+                                  "of resident experts plus that and %llu MiB reserve (#2090/#6687; %s=1 or STRATA_PREFILL_RAM_RESERVE_MIB=N overrides)\n",
+                          o.prefill_raise_who, (long long) next, (long long) cand, (long long) extra_slots, (unsigned long long) extra_mib,
+-                         (unsigned long long) avail_mib, (unsigned long long) pin_mib, (unsigned long long) ram_reserve_mib, chunk_env_name);
++                         (unsigned long long) avail_mib, cma_note, (unsigned long long) pin_mib, (unsigned long long) ram_reserve_mib,
++                         chunk_env_name);
+             cand = next;
+             continue;
+         }
+-- 
+2.53.0
+
