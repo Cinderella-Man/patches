@@ -1,4 +1,4 @@
-From 4102a479b9f95ce0bd42a8e90d431f8f8b0a947f Mon Sep 17 00:00:00 2001
+From 5809fdfa67ef7e14c1e52709bedd9c1fc2a232a6 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 10:35:53 +0100
 Subject: [PATCH 14/14] split: FNX_EXPERT_HOST_TRIM=1 gives back the host
@@ -17,17 +17,20 @@ GiB); its other slots, the hottest experts, are pinned (ExpertCache::npin: the p
 below them). The experts' host copies are anonymous mappings registered with CUDA. Once the engine is up (sfnx: after the
 arena is filled), Model::trim_host_copies unregisters each block, registers the kept experts' pages again (whole pages, merged;
 the device address of registered memory is its host address on this platform, checked first) and drops the pinned experts'
-pages with MADV_DONTNEED; the PLE and token tables are locked after that, in the RAM it freed. Placing the experts again or a
+pages with MADV_DONTNEED; the PLE and token tables are locked after that, in the RAM it freed (that late lock counts the CMA
+pages as room: locked page-cache pages may sit in them, and no large page-locked allocation follows; without them Swift-1.5
+Q5_K_M left 2.4 GiB of its table to the disk and read 46 prompt tokens a second). Placing the experts again or a
 second engine over the model is refused after the trim. Without the variable nothing changes.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- engine/src/split/src/engine.cu  |   7 +-
- engine/src/split/src/model.cpp  | 119 ++++++++++++++++++++++++++++++--
- engine/src/split/src/model.hpp  |  13 ++++
- engine/src/split/src/moe.cuh    |   2 +-
- engine/src/split/tools/sfnx.cpp |   6 ++
- 5 files changed, 138 insertions(+), 9 deletions(-)
+ engine/src/split/src/engine.cu   |   7 +-
+ engine/src/split/src/memlock.hpp |   6 +-
+ engine/src/split/src/model.cpp   | 130 ++++++++++++++++++++++++++++---
+ engine/src/split/src/model.hpp   |  13 ++++
+ engine/src/split/src/moe.cuh     |   2 +-
+ engine/src/split/tools/sfnx.cpp  |   6 ++
+ 6 files changed, 149 insertions(+), 15 deletions(-)
 
 diff --git a/engine/src/split/src/engine.cu b/engine/src/split/src/engine.cu
 index 101302dd3..65495ff8f 100644
@@ -61,10 +64,64 @@ index 101302dd3..65495ff8f 100644
          arena_slots(ec, from, to, b.st);
          ck(cudaStreamSynchronize(b.st), "arena: slots");
          if (to < from) arena_refill(c, from, to);
+diff --git a/engine/src/split/src/memlock.hpp b/engine/src/split/src/memlock.hpp
+index a43b1ff76..fc22ed5a4 100644
+--- a/engine/src/split/src/memlock.hpp
++++ b/engine/src/split/src/memlock.hpp
+@@ -86,7 +86,9 @@ inline uint64_t proc_kib(const char* file, const char* key) {   // "Key:   123 k
+ inline uint64_t lock_page_ceil(uint64_t x) { return (x + kLockPage - 1) / kLockPage * kLockPage; }
+ 
+ // Step 1 and the environment: the soft limit raised towards the hard limit for `need` bytes (plus 1 GiB of room for the other locks), then what is left.
+-inline LockEnv read_lock_env(uint64_t need) {
++// cma_ok: the CMA pages count as room (the late lock after the host trim, FNX_EXPERT_HOST_TRIM: locked page-cache pages may sit in
++// them, and no large page-locked allocation follows)
++inline LockEnv read_lock_env(uint64_t need, bool cma_ok = false) {
+     LockEnv e;
+ #ifdef _WIN32
+     (void) need;
+@@ -124,7 +126,7 @@ inline LockEnv read_lock_env(uint64_t need) {
+     const uint64_t avail = proc_kib("/proc/meminfo", "MemAvailable") * 1024, total = proc_kib("/proc/meminfo", "MemTotal") * 1024;
+     // less every CMA page (pinned_guard.hpp): MemAvailable counts them, the engine's page-locked buffers cannot use them, and locking into the RAM
+     // those still need would stop the start there (Kexec HandOver's scratch: 17.4 GiB of a 121 GiB PC on Ubuntu's 7.0 kernels)
+-    const uint64_t cma = cma_bytes();
++    const uint64_t cma = cma_ok ? 0 : cma_bytes();
+     e.avail = avail ? (avail > cma ? avail - cma : 0) : UINT64_MAX;   // no /proc/meminfo: no RAM cut
+     e.reserve = std::max<uint64_t>(kLockReserveMinBytes, total / kLockReserveShareDiv);
+     return e;
 diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
-index f37facfc8..6472717a1 100644
+index f37facfc8..ca7a82983 100644
 --- a/engine/src/split/src/model.cpp
 +++ b/engine/src/split/src/model.cpp
+@@ -213,7 +213,7 @@ const float* f32_data(const Tensor& t, size_t n) {
+ // The host-read tables locked in RAM as far as this machine lets the engine (memlock.hpp): the memory-lock limit raised as far as the hard limit allows, the free RAM
+ // respected, the parts locked in the order given, the rest read into memory by the same 16 threads. Never a failed start because of the lock. Returns the one log
+ // line (empty when everything is locked); it is printed here too.
+-std::string lock_tables(const std::vector<const Tensor*>& ts) {
++std::string lock_tables(const std::vector<const Tensor*>& ts, bool cma_ok = false) {
+     std::vector<LockPart> parts;
+     uint64_t want = 0;
+     for (const Tensor* t : ts) {
+@@ -224,7 +224,7 @@ std::string lock_tables(const std::vector<const Tensor*>& ts) {
+         parts.push_back(p);
+         want += lock_page_ceil(t->nbytes) + kLockPage;
+     }
+-    const LockEnv env = read_lock_env(want);
++    const LockEnv env = read_lock_env(want, cma_ok);
+     const LockOutcome out = lock_parts(parts, env);
+     const std::string line = lock_line(parts, out);
+     if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+@@ -238,9 +238,9 @@ std::string lock_tables(const std::vector<const Tensor*>& ts) {
+ // prompts at 160 tokens/s, 4K, against 2,996 locked). Called once the weights are placed: the routed experts' page-locked copies (an expert cache's)
+ // are a need and the lock is a speed measure, so the lock takes what they leave. Locking first (as before) let the tables take the RAM the copies
+ // then ran out of on a 121 GiB PC with a model with 63 GiB of routed experts beside a 27 GiB table (ukisai's Swift-1.5 IQ4_NL).
+-void lock_host_tables(const Tensor* ple_table, const Tensor* tok_embd) {
++void lock_host_tables(const Tensor* ple_table, const Tensor* tok_embd, bool cma_ok = false) {
+     const auto t0 = std::chrono::steady_clock::now();
+-    const bool all = lock_tables({ple_table, tok_embd}).empty();
++    const bool all = lock_tables({ple_table, tok_embd}, cma_ok).empty();
+     std::fprintf(stderr, "fnx: %s and %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
+                  (tok_embd->nbytes + ple_table->nbytes) / 1e9, all ? "locked" : "read",
+                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 @@ -282,6 +282,7 @@ struct Up {
      CardW& c;
      Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
@@ -179,7 +236,7 @@ index f37facfc8..6472717a1 100644
      choose_residency();
      each_card(cards, [&](CardW& c) {
          if (c.ec_host_gu.size() != (size_t) NL * NEXP) throw std::runtime_error("fnx: placing experts needs their host copies");
-@@ -1615,12 +1649,84 @@ void Model::place_experts() {
+@@ -1615,12 +1649,87 @@ void Model::place_experts() {
              }
          } else {
              const std::vector<const char*> hgu = c.ec_host_gu, hdn = c.ec_host_dn;
@@ -257,14 +314,17 @@ index f37facfc8..6472717a1 100644
 +
 +void Model::lock_host_tables_now() {
 +#if !FNX_27B
-+    lock_host_tables(ple_table, tok_embd);
++    // after the trim the CMA pages count as room for the lock: locked page-cache pages may sit in them, and the engine makes no
++    // large page-locked allocation after this (Swift-1.5 Q5_K_M left 2.4 GiB of its table unlocked without them, and read
++    // those rows from the disk: 46 prompt tokens a second against 167 for Q5_K_S, whose table fit)
++    lock_host_tables(ple_table, tok_embd, trimmed);
 +#endif
 +}
 +
  void Model::free_experts() {
      each_card(cards, [&](CardW& c) {
          for (void* p : c.expert_mem) ck(cudaFree(p), "free experts");
-@@ -1670,8 +1776,9 @@ void card_fields(CardW& c, F f) {
+@@ -1670,8 +1779,9 @@ void card_fields(CardW& c, F f) {
          f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
  }
  #if !FNX_27B   // the 27B has no holder (plain loads only)

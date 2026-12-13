@@ -49,7 +49,7 @@ nearly so.
 | `0011-split-stop-before-a-page-locked-allocation-...` | every page-locked allocation first checks the RAM that can still be locked (MemAvailable less every CMA page) and stops the start with a clear line instead of freezing Linux; `FNX_LOCK_RESERVE_MIB`, `FNX_LOCK_CHECK=0` | new |
 | `0012-split-lock-the-PLE-and-token-tables-after-...` | the per-layer and token tables are locked after the experts' page-locked copy is made, in the RAM it leaves (CMA pages left out) | new |
 | `0013-split-read-ukisai-s-Swift-1.5-GGUFs-...` | ukisai's Swift-1.5 quants load: IQ2_XS, Q2_K, Q3_K and Q4_1 experts (decode dots and prompt tiles), K-quant / i-quant dense tensors, Q4_0 / Q4_1 / Q5_0 / Q5_1 per-layer tables | new |
-| `0014-split-FNX_EXPERT_HOST_TRIM-1-gives-back-...` | `FNX_EXPERT_HOST_TRIM=1`: the pools' hottest experts are pinned on the cards, and once the engine is up their RAM copies are given back and the per-layer table is locked in that RAM; for models whose experts and table do not both fit in lockable RAM | new, opt-in |
+| `0014-split-FNX_EXPERT_HOST_TRIM-1-gives-back-...` | `FNX_EXPERT_HOST_TRIM=1`: the pools' hottest experts are pinned on the cards, and once the engine is up their RAM copies are given back and the per-layer table is locked in that RAM (CMA pages counted as room for that late lock); for models whose experts and table do not both fit in lockable RAM | new, opt-in |
 
 ## Measured
 
@@ -77,6 +77,11 @@ ukisai's Swift-1.5 fine-tune, the same setup (0013; 1K / 8K / 32K):
 | Q3_K_M (92.0 GB) | 536 / 2,930 / 3,276 | 189 / 186 / 150 |
 | IQ4_XS (97.7 GB) | 591 / 3,067 / 3,113 | 176 / 187 / 174 |
 | Q4_K_M (119.6 GB), `FNX_EXPERT_HOST_TRIM=1` | 244 / 1,362 / 2,361 | 143 / 117 / 125 |
+
+Every Swift-1.5 quant from IQ2_XXS to Q5_K_M runs this way on three RTX 3090s and 121 GiB of RAM; through the server's
+API (1K / 8K / 32K-token prompts) from 1,808 / 3,340 / 3,578 prompt and ~190-225 decode tokens/s for IQ2_XXS down to
+138 / 1,118 / 1,735 and ~95 for Q5_K_M, whose experts are 85.5 GiB. Q5_K_L (the same experts and a 50.7 GiB Q8_0 table)
+needs more than a 110 GiB memory limit there; Q6_K (101.4 GiB of experts) cannot be page-locked at all.
 
 UD-Q3_K_XL and UD-IQ4_XS do not fit the three cards beside a 256K K/V pool: the engine keeps 4.5 and 8.6 GiB of their
 experts in RAM, which costs short prompts (the experts are copied in every prompt pass). Generation speed moves with how
