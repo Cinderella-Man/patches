@@ -1,7 +1,7 @@
 From 5a4bba3386edea90c645910a6a765f56c084c705 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 19:45:31 +0100
-Subject: [PATCH 06/13] terminal: the conversation cache budget counts every
+Subject: [PATCH 06/14] terminal: the conversation cache budget counts every
  part of a split GGUF
 
 `--native` names the first part of a split GGUF (`...-00001-of-00006.gguf`), which is often only the metadata, so the

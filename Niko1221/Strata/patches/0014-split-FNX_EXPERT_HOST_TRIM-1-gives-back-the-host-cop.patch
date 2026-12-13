@@ -1,0 +1,349 @@
+From 4102a479b9f95ce0bd42a8e90d431f8f8b0a947f Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 10:35:53 +0100
+Subject: [PATCH 14/14] split: FNX_EXPERT_HOST_TRIM=1 gives back the host
+ copies of the experts that never leave the cards
+
+With its expert cache (the default arena, also FNX_EXPERT_RAM_GIB=0) the split engine keeps a page-locked copy of every routed
+expert in RAM, whatever the cards hold, because the plan's CLOCK and the arena's lending may move any expert out of its slot.
+A model whose experts are most of the RAM that page-locked memory can use then leaves its PLE table to the page cache and the
+disk: ukisai's Swift-1.5 Q4_K_M (75 GiB of experts) on three RTX 3090s and 121 GiB of RAM (17.4 GiB of it CMA pages) read
+2 prompt tokens a second and decoded 12 a second, the table 9.4 of 33.4 GiB locked.
+
+FNX_EXPERT_HOST_TRIM=1 (a plain load with the arena and the cache): every pool's slots are ordered coldest first by the
+profile, as the arena pool's were; a pool keeps a CLOCK window of rotating slots (an eighth of them, at least a window's) and,
+in the arena pool, the slots the K/V pool may borrow (FNX_TRIM_LEND_MIB a card, default 2048: 256K positions take about 1.6
+GiB); its other slots, the hottest experts, are pinned (ExpertCache::npin: the plan's CLOCK range and the arena's cap stop
+below them). The experts' host copies are anonymous mappings registered with CUDA. Once the engine is up (sfnx: after the
+arena is filled), Model::trim_host_copies unregisters each block, registers the kept experts' pages again (whole pages, merged;
+the device address of registered memory is its host address on this platform, checked first) and drops the pinned experts'
+pages with MADV_DONTNEED; the PLE and token tables are locked after that, in the RAM it freed. Placing the experts again or a
+second engine over the model is refused after the trim. Without the variable nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/engine.cu  |   7 +-
+ engine/src/split/src/model.cpp  | 119 ++++++++++++++++++++++++++++++--
+ engine/src/split/src/model.hpp  |  13 ++++
+ engine/src/split/src/moe.cuh    |   2 +-
+ engine/src/split/tools/sfnx.cpp |   6 ++
+ 5 files changed, 138 insertions(+), 9 deletions(-)
+
+diff --git a/engine/src/split/src/engine.cu b/engine/src/split/src/engine.cu
+index 101302dd3..65495ff8f 100644
+--- a/engine/src/split/src/engine.cu
++++ b/engine/src/split/src/engine.cu
+@@ -431,7 +431,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+             const ExpertCache& ec = m.cards[c].ec;
+             const int p = ec.arena_pool, keep = EXPERT_WINDOW_SLOTS;
+             const size_t page = kvp_page(c) * sizeof(uint16_t);
+-            const size_t room = (size_t) (ec.n[p] - keep) * ec.slot_bytes[p] + (arena_slot_off(c) - (size_t) n_pages * page);
++            // the pinned tail (FNX_EXPERT_HOST_TRIM: ExpertCache::npin) is never lent
++            const size_t room = (size_t) (ec.n[p] - keep - ec.npin[p]) * ec.slot_bytes[p] + (arena_slot_off(c) - (size_t) n_pages * page);
+             arena_cap_ = std::min(arena_cap_, n_pages + (int) (room / page));
+         }
+     } else {
+@@ -536,6 +537,7 @@ size_t Engine::arena_slot_off(int c) const {
+ // lent, reclaimed and replaced slots), every expert of the pool's layers at its host copy, then each slot's expert
+ // copied in from it
+ void Engine::arena_fill(int c, cudaStream_t st) {
++    if (m_.trimmed) throw std::runtime_error("arena: a second engine over a model whose experts' host copies were trimmed (FNX_EXPERT_HOST_TRIM)");
+     ExpertCache& ec = m_.cards[c].ec;
+     const CardW& w = m_.cards[c];
+     const int p = ec.arena_pool;
+@@ -648,7 +650,8 @@ void Engine::arena_set(int w) {
+         ck(cudaSetDevice(b.dev), "set");
+         ck(cudaDeviceSynchronize(), "arena: cards idle");
+         const int from = arena_slots_for(c, arena_w_), to = arena_slots_for(c, w);
+-        if (to > ec.n[ec.arena_pool] - EXPERT_WINDOW_SLOTS) throw std::runtime_error("arena: card " + std::to_string(c) + " would keep too few slots");
++        if (to > ec.n[ec.arena_pool] - EXPERT_WINDOW_SLOTS - ec.npin[ec.arena_pool])
++            throw std::runtime_error("arena: card " + std::to_string(c) + " would keep too few slots");
+         arena_slots(ec, from, to, b.st);
+         ck(cudaStreamSynchronize(b.st), "arena: slots");
+         if (to < from) arena_refill(c, from, to);
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index f37facfc8..6472717a1 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -282,6 +282,7 @@ struct Up {
+     CardW& c;
+     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
+     std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)
++    bool trim = false;                    // FNX_EXPERT_HOST_TRIM: host copies as registered anonymous mappings (CardW::host_blocks)
+     template <typename T> T* put(const void* host, size_t bytes) {
+         void* d = nullptr;
+         if (store) d = store->dev(c.dev, bytes);
+@@ -309,6 +310,21 @@ struct Up {
+         }
+         void* hp = nullptr;
+         if (!store) check_lockable(bytes, "the routed experts' copy in RAM (card " + std::to_string(c.dev) + ")");
++#ifndef _WIN32
++        if (trim && !store) {   // pages trim_host_copies can unregister and give back one expert at a time
++            const size_t len = (bytes + 4095) / 4096 * 4096;
++            void* m = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++            if (m == MAP_FAILED) throw std::runtime_error("place: " + std::to_string(len >> 20) + " MiB for the experts' host copy: " + std::strerror(errno));
++            const cudaError_t e = cudaHostRegister(m, len, cudaHostRegisterMapped | cudaHostRegisterPortable);
++            if (e != cudaSuccess) {
++                munmap(m, len);
++                throw std::runtime_error("place: registering " + std::to_string(len >> 20) + " MiB of host memory for experts: " + cudaGetErrorString(e));
++            }
++            c.host_blocks.emplace_back((char*) m, len);
++            c.host_bytes += bytes;
++            return (uint8_t*) m;
++        }
++#endif
+         const cudaError_t err = store ? (hp = store->host(c.dev, bytes), cudaSuccess) : cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
+         if (err != cudaSuccess)
+             throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB of page-locked host memory for experts: " +
+@@ -363,7 +379,7 @@ struct Up {
+                 if (ec.pool_of[l] == p)
+                     for (int e = 0; e < NEXP; ++e)
+                         if (res[(size_t) l][(size_t) e]) owner.push_back(l * NEXP + e);
+-            if (p == ec.arena_pool)
++            if (p == ec.arena_pool || (trim && arena_score))   // the host trim: every pool coldest first, its hottest slots last
+                 std::stable_sort(owner.begin() + ec.s0[p], owner.end(),
+                                  [&](int a, int b) { return (*arena_score)[(size_t) a] < (*arena_score)[(size_t) b]; });
+             for (int s = ec.s0[p]; s < (int) owner.size(); ++s) slot_of[(size_t) owner[(size_t) s]] = s;
+@@ -373,6 +389,17 @@ struct Up {
+                                          std::to_string(EXPERT_WINDOW_SLOTS) + " (fewer experts in RAM)");
+             ec.dn_off[p] = sizes[(size_t) p].first;
+             ec.slot_bytes[p] = sizes[(size_t) p].first + sizes[(size_t) p].second;
++            if (trim && arena_score) {
++                // FNX_EXPERT_HOST_TRIM: a CLOCK window of rotating slots (an eighth, at least a window's), in the arena pool also
++                // the slots the K/V pool may borrow (FNX_TRIM_LEND_MIB a card, default 2048: 256K positions need about 1.6 GiB),
++                // coldest first; the rest, the hottest, are pinned (the plan and the arena never touch them)
++                static const long long lend_mib = env_int("FNX_TRIM_LEND_MIB", 2048);
++                const int rot = std::max(EXPERT_WINDOW_SLOTS, ec.n[p] / 8);
++                const int lend = p == ec.arena_pool ? (int) std::min<long long>(std::max(ec.n[p] - rot, 0),
++                                                                                ((lend_mib << 20) + (long long) ec.slot_bytes[p] - 1) / (long long) ec.slot_bytes[p])
++                                                    : 0;
++                ec.npin[p] = std::max(0, ec.n[p] - rot - lend);
++            }
+             if (p == ec.arena_pool) continue;
+             ck(cudaMalloc(&ec.pool[p], (size_t) ec.n[p] * ec.slot_bytes[p]), "expert cache: slots");
+             if (track) track->push_back(ec.pool[p]);
+@@ -774,9 +801,10 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
+ // once this card is through with it.
+ // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
+ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
+-               Store* store, bool host_experts) {
++               Store* store, bool host_experts, bool trim) {
+     ck(cudaSetDevice(c.dev), "cudaSetDevice");
+     Up up{c, store};
++    up.trim = trim;
+     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
+     // recurrent channel lists: q, k for this card's key heads; v for its value heads (s * NKH + k)
+     std::vector<int> qch, kch, vch, vblocks;
+@@ -908,6 +936,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
+         const size_t before = c.bytes;
+         Up ue{c, store, &c.expert_mem};
++        ue.trim = trim;
+         ue.expert_cache(resident, hgu, hdn, arena_score);
+         c.expert_bytes = c.bytes - before;
+     } else if (host_experts) c.ec_host_gu = hgu, c.ec_host_dn = hdn;   // the holder: placed by a worker
+@@ -1499,6 +1528,10 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+     if (how == Load::HOLD && !store) throw std::runtime_error("fnx: holding needs a store");
+ #if !FNX_27B
+     if (how == Load::PLAIN) choose_residency();   // the holder leaves that to its workers: every expert to a host copy
++    // FNX_EXPERT_HOST_TRIM=1: a plain load with the arena and an expert cache only (trim_host_copies says why it is for)
++    host_trim = how == Load::PLAIN && arena && !resident.empty() && env_flag("FNX_EXPERT_HOST_TRIM");
++    if (env_flag("FNX_EXPERT_HOST_TRIM") && !host_trim)
++        std::fprintf(stderr, "fnx: FNX_EXPERT_HOST_TRIM ignored: it needs a plain load with the arena and the expert cache\n");
+ #endif
+     const auto t0 = std::chrono::steady_clock::now();
+     Stager st(g, stage_groups(g), NCARD);
+@@ -1508,7 +1541,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+         th.emplace_back([&, c] {
+             try {
+                 load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
+-                          how == Load::HOLD || !resident.empty());
++                          how == Load::HOLD || !resident.empty(), host_trim);
+             } catch (const std::exception& e) {
+                 errs[c] = e.what();
+                 st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
+@@ -1524,7 +1557,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+     std::fprintf(stderr, "fnx: weights read in %.1f s of reading (%.1f GB from the disk%s, %.1f GB from the page cache), placed in %.1f s\n",
+                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+ #if !FNX_27B
+-    lock_host_tables(ple_table, tok_embd);
++    if (!host_trim) lock_host_tables(ple_table, tok_embd);   // with the host trim: after it (lock_host_tables_now)
+ #endif
+ }
+ 
+@@ -1602,6 +1635,7 @@ void each_card(std::vector<CardW>& cards, F f) {
+ }  // namespace
+ 
+ void Model::place_experts() {
++    if (trimmed) throw std::runtime_error("fnx: the experts cannot be placed again after the host trim (FNX_EXPERT_HOST_TRIM) released their copies");
+     choose_residency();
+     each_card(cards, [&](CardW& c) {
+         if (c.ec_host_gu.size() != (size_t) NL * NEXP) throw std::runtime_error("fnx: placing experts needs their host copies");
+@@ -1615,12 +1649,84 @@ void Model::place_experts() {
+             }
+         } else {
+             const std::vector<const char*> hgu = c.ec_host_gu, hdn = c.ec_host_dn;
++            up.trim = host_trim;
+             up.expert_cache(resident, hgu, hdn, arena ? &score : nullptr);
+         }
+         c.expert_bytes = c.bytes - before;
+     });
+ }
+ 
++// FNX_EXPERT_HOST_TRIM=1, once the engine is up: the host copies of the experts in the pools' pinned tails (ExpertCache::npin:
++// the hottest, which the plan's CLOCK and the arena's lending never move) are given back to the kernel. An expert cache keeps a
++// page-locked copy of every routed expert for the slots it may fill again; without the trim, a model whose experts are most of
++// the RAM page-locked memory can use (Swift-1.5 Q4_K_M: 75 GiB of experts on a 121 GiB PC that keeps 17.4 GiB as CMA pages)
++// leaves its PLE table to the disk: 2 prompt tokens a second. Each card's copies are registered anonymous mappings
++// (Up::expert_buf): every block is unregistered, its kept experts' pages registered again (merged where they touch; the device
++// address of a registered page is its host address on this platform, checked first, so the tables stay right), and the pages
++// only pinned experts used are dropped (MADV_DONTNEED).
++void Model::trim_host_copies() {
++#ifndef _WIN32
++    if (!host_trim || trimmed) return;
++    const size_t page = 4096;
++    size_t freed = 0, kept = 0;
++    int pinned_n = 0;
++    for (CardW& c : cards) {
++        ck(cudaSetDevice(c.dev), "cudaSetDevice");
++        int same = 0;
++        ck(cudaDeviceGetAttribute(&same, cudaDevAttrCanUseHostPointerForRegisteredMem, c.dev), "host pointer attribute");
++        if (!same) {
++            std::fprintf(stderr, "fnx: host trim skipped: card %d does not use host pointers for registered memory\n", c.dev);
++            return;
++        }
++    }
++    for (CardW& c : cards) {
++        ck(cudaSetDevice(c.dev), "cudaSetDevice");
++        const ExpertCache& ec = c.ec;
++        std::vector<char> pinned((size_t) NL * NEXP, 0);
++        for (int p = 0; p < ec.n_pools; ++p)
++            for (int s = ec.s0[p] + ec.n[p] - ec.npin[p]; s < ec.s0[p] + ec.n[p]; ++s) pinned[(size_t) c.ec_owner0[(size_t) s]] = 1;
++        // the kept experts' byte ranges [a, b): what stays registered
++        std::vector<std::pair<uintptr_t, uintptr_t>> keep;
++        for (size_t i = 0; i < pinned.size(); ++i) {
++            if (pinned[i]) { ++pinned_n; continue; }
++            const LayerW& L = c.L[i / NEXP];
++            keep.push_back({(uintptr_t) c.ec_host_gu[i], (uintptr_t) c.ec_host_gu[i] + L.gu_e_stride});
++            keep.push_back({(uintptr_t) c.ec_host_dn[i], (uintptr_t) c.ec_host_dn[i] + L.down_e_stride});
++        }
++        std::sort(keep.begin(), keep.end());
++        for (const auto& [base, len] : c.host_blocks) {
++            const uintptr_t b0 = (uintptr_t) base, b1 = b0 + len;
++            // the block's kept ranges widened to whole pages and merged
++            std::vector<std::pair<uintptr_t, uintptr_t>> runs;
++            for (auto it = std::lower_bound(keep.begin(), keep.end(), std::make_pair(b0, (uintptr_t) 0)); it != keep.end() && it->first < b1; ++it) {
++                const uintptr_t a = it->first / page * page, e = std::min(b1, (it->second + page - 1) / page * page);
++                if (!runs.empty() && a <= runs.back().second) runs.back().second = std::max(runs.back().second, e);
++                else runs.push_back({a, e});
++            }
++            ck(cudaHostUnregister(base), "host trim: unregister");
++            uintptr_t at = b0;
++            for (const auto& [a, e] : runs) {
++                if (a > at) { madvise((void*) at, a - at, MADV_DONTNEED); freed += a - at; }
++                ck(cudaHostRegister((void*) a, e - a, cudaHostRegisterMapped | cudaHostRegisterPortable), "host trim: register");
++                kept += e - a;
++                at = e;
++            }
++            if (b1 > at) { madvise((void*) at, b1 - at, MADV_DONTNEED); freed += b1 - at; }
++        }
++        c.host_bytes = 0;
++    }
++    trimmed = true;
++    std::fprintf(stderr, "fnx: host trim: %.1f GiB of the experts' host copies given back (%d experts pinned on the cards for good), %.1f GiB kept\n",
++                 freed / (double) (1ull << 30), pinned_n / (int) cards.size(), kept / (double) (1ull << 30));
++#endif
++}
++
++void Model::lock_host_tables_now() {
++#if !FNX_27B
++    lock_host_tables(ple_table, tok_embd);
++#endif
++}
++
+ void Model::free_experts() {
+     each_card(cards, [&](CardW& c) {
+         for (void* p : c.expert_mem) ck(cudaFree(p), "free experts");
+@@ -1670,8 +1776,9 @@ void card_fields(CardW& c, F f) {
+         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
+ }
+ #if !FNX_27B   // the 27B has no holder (plain loads only)
+-// 1280 (was 896): the ExpertCache inside grew with EC_POOLS 16; place_experts makes it, the holder's image does not carry it
+-static_assert(sizeof(CardW) == 1280, "CardW changed: put what load_card stores in card_fields, then update this size");
++// 1368 (was 896, then 1280): the ExpertCache inside grew with EC_POOLS 16 and npin, and host_blocks came; place_experts and the
++// trim's loader make them, the holder's image does not carry them
++static_assert(sizeof(CardW) == 1368, "CardW changed: put what load_card stores in card_fields, then update this size");
+ #endif
+ // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
+ template <typename F>
+diff --git a/engine/src/split/src/model.hpp b/engine/src/split/src/model.hpp
+index a500a9b08..75277c50d 100644
+--- a/engine/src/split/src/model.hpp
++++ b/engine/src/split/src/model.hpp
+@@ -101,6 +101,9 @@ struct ExpertCache {
+     int n_pools = 0;
+     int pool_of[NL] = {};                // each layer's pool
+     int s0[EC_POOLS] = {}, n[EC_POOLS] = {};   // a pool's slots: [s0, s0 + n) of the slot numbers
++    // FNX_EXPERT_HOST_TRIM=1: a pool's last npin slots hold its hottest experts for good (the plan's CLOCK and the
++    // arena's lending stay below them), so their host copies are released once the engine is up (Model::trim_host_copies)
++    int npin[EC_POOLS] = {};
+     size_t slot_bytes[EC_POOLS] = {}, dn_off[EC_POOLS] = {};
+     char* pool[EC_POOLS] = {};
+     const char** ep_gu = nullptr;        // [NL * NEXP]: where each expert's gate|up is now
+@@ -202,6 +205,9 @@ struct CardW {
+     std::vector<int> ec_owner0, ec_slot0;   // ec.owner / slot_of as loaded (an arena engine starts from them again)
+     std::vector<void*> expert_mem;     // what Model::place_experts allocated (freed by free_experts)
+     size_t expert_bytes = 0;
++    // FNX_EXPERT_HOST_TRIM=1: the experts' host copies as anonymous mappings registered with CUDA (mapped, portable),
++    // each a page-aligned (address, bytes): what trim_host_copies takes apart
++    std::vector<std::pair<char*, size_t>> host_blocks;
+ };
+ 
+ // the draft (MTP) layer on one card: an attention layer (hc [0] before the attention, [1] before the MoE), its input
+@@ -261,6 +267,13 @@ struct Model {
+     // engine's arena and lent to the K/V pool coldest first as it grows (score: the profile's, per byte; higher is hotter)
+     bool arena = false;
+     std::vector<double> score;           // [NL * NEXP]
++    // FNX_EXPERT_HOST_TRIM=1 (a plain load with the arena): the pools' hottest slots never give their experts up, so once the
++    // engine is up (its arena filled) trim_host_copies releases those experts' host copies (most of them when the cards
++    // hold most experts), and the PLE and token tables are locked after that (lock_host_tables_now) instead of at load.
++    // Placing the experts again (place_experts) or a second engine over this model is refused after the trim.
++    bool host_trim = false, trimmed = false;
++    void trim_host_copies();
++    void lock_host_tables_now();
+     explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
+     // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
+     void choose_residency();
+diff --git a/engine/src/split/src/moe.cuh b/engine/src/split/src/moe.cuh
+index b3837cbc4..c625349c5 100644
+--- a/engine/src/split/src/moe.cuh
++++ b/engine/src/split/src/moe.cuh
+@@ -23,7 +23,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
+         if (lane == 0) list[0] = 0;
+         return;
+     }
+-    const int s0 = ec.s0[p] + lent, n = ec.n[p] - lent;
++    const int s0 = ec.s0[p] + lent, n = ec.n[p] - lent - ec.npin[p];   // the pinned tail (FNX_EXPERT_HOST_TRIM) never gives a slot
+     for (int j = lane; j < nj; j += 32)
+         if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0) ec.ref[s] = 2;
+     __syncwarp();
+diff --git a/engine/src/split/tools/sfnx.cpp b/engine/src/split/tools/sfnx.cpp
+index 11bf62e5a..badc75b78 100644
+--- a/engine/src/split/tools/sfnx.cpp
++++ b/engine/src/split/tools/sfnx.cpp
+@@ -1131,6 +1131,12 @@ int main(int argc, char** argv) {
+         e.emplace(*m, a.max_ctx, a.batch);
+         if (mtp) e->mtp_attach(*mtp);
+         else e->df2_attach(*df2);
++        // FNX_EXPERT_HOST_TRIM=1: the pinned experts' host copies go now that the engine is up, then the PLE and token tables are
++        // locked in the RAM that freed (Model::trim_host_copies)
++        if (m->host_trim) {
++            m->trim_host_copies();
++            m->lock_host_tables_now();
++        }
+     } catch (const std::exception& ex) {
+         fail(ex);
+     }
+-- 
+2.53.0
+

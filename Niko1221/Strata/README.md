@@ -8,6 +8,8 @@ computes a share of every layer, so all of them work on every token), faster and
   and 0009 keeps UD-Q2_0's 2-bit experts at 2.5 bits instead of 4.5 (about 8 GB less VRAM).
 - **ukisai's Swift-1.5 fine-tune runs on it too** (0013): its quants carry Q2_K, Q3_K, IQ2_XS and Q4_1 experts, K-quant
   and i-quant dense tensors and Q4_0 / Q4_1 / Q5_0 / Q5_1 per-layer tables, which the engine did not read.
+- **Models bigger than your RAM's share for experts run at all** (0014, opt-in): Swift-1.5 Q4_K_M (75 GiB of experts)
+  went from 2 to 244 / 1,362 / 2,361 prompt tokens/s at 1K / 8K / 32K on three RTX 3090s and 121 GiB of RAM.
 - **A model too big for your RAM no longer freezes the machine** (0011, 0012): the engine keeps a page-locked copy of
   every routed expert in RAM; on Linux, running out of RAM that can be page-locked stalls the whole machine. Now the
   start stops with a line saying how much it needed, and the per-layer table is locked only in the RAM the experts
@@ -47,6 +49,7 @@ nearly so.
 | `0011-split-stop-before-a-page-locked-allocation-...` | every page-locked allocation first checks the RAM that can still be locked (MemAvailable less every CMA page) and stops the start with a clear line instead of freezing Linux; `FNX_LOCK_RESERVE_MIB`, `FNX_LOCK_CHECK=0` | new |
 | `0012-split-lock-the-PLE-and-token-tables-after-...` | the per-layer and token tables are locked after the experts' page-locked copy is made, in the RAM it leaves (CMA pages left out) | new |
 | `0013-split-read-ukisai-s-Swift-1.5-GGUFs-...` | ukisai's Swift-1.5 quants load: IQ2_XS, Q2_K, Q3_K and Q4_1 experts (decode dots and prompt tiles), K-quant / i-quant dense tensors, Q4_0 / Q4_1 / Q5_0 / Q5_1 per-layer tables | new |
+| `0014-split-FNX_EXPERT_HOST_TRIM-1-gives-back-...` | `FNX_EXPERT_HOST_TRIM=1`: the pools' hottest experts are pinned on the cards, and once the engine is up their RAM copies are given back and the per-layer table is locked in that RAM; for models whose experts and table do not both fit in lockable RAM | new, opt-in |
 
 ## Measured
 
@@ -63,7 +66,7 @@ engine's own timings, the same prompts for every row.
 | UD-IQ3_XXS (83.6 GB) | (loads without them) | 2,263 / 3,613 / 3,628 / 3,446 | 294 / 199 / 193 / 164 |
 | UD-Q3_K_XL (89.5 GB) | 0008 | 1,392 / 3,460 / 3,484 / 3,320 | 221 / 189 / 175 / 163 |
 | UD-IQ4_XS (93.7 GB) | 0008 | 797 / 3,276 / 3,345 / 3,215 | 202 / 176 / 179 / 160 |
-| UD-Q4_K_XL (111.3 GB) | 0012 | 337 / 2,422 / - / - | 132 / 120 / - / - |
+| UD-Q4_K_XL (111.3 GB) | 0012, 0014 (`FNX_EXPERT_HOST_TRIM=1`) | 327 / 2,528 / 2,510 / - | 154 / 126 / 123 / - |
 
 ukisai's Swift-1.5 fine-tune, the same setup (0013; 1K / 8K / 32K):
 
@@ -73,6 +76,7 @@ ukisai's Swift-1.5 fine-tune, the same setup (0013; 1K / 8K / 32K):
 | Q2_K (80.9 GB) | 1,980 / 3,539 / 3,672 | 226 / 250 / 189 |
 | Q3_K_M (92.0 GB) | 536 / 2,930 / 3,276 | 189 / 186 / 150 |
 | IQ4_XS (97.7 GB) | 591 / 3,067 / 3,113 | 176 / 187 / 174 |
+| Q4_K_M (119.6 GB), `FNX_EXPERT_HOST_TRIM=1` | 244 / 1,362 / 2,361 | 143 / 117 / 125 |
 
 UD-Q3_K_XL and UD-IQ4_XS do not fit the three cards beside a 256K K/V pool: the engine keeps 4.5 and 8.6 GiB of their
 experts in RAM, which costs short prompts (the experts are copied in every prompt pass). Generation speed moves with how
@@ -93,9 +97,9 @@ Strata's MTP draft layer instead of DFlash2 (prompts 35 % slower), `--spec 4` / 
 prompt chunks. **The split engine needs RAM for every expert**: with its expert cache (the default) it keeps a
 page-locked copy of every routed expert in RAM beside the per-layer table, whatever the cards hold. On a 121 GiB machine
 whose kernel keeps 17.4 GiB that page-locked memory cannot use (Ubuntu's 7.0 kernels: Kexec HandOver's scratch), UD-Q4_K_XL
-(71.7 GiB of experts) froze the machine before 0011 and 0012; with them it starts (the table partly locked) and runs at
-the speeds above. Bigger ones (Swift-1.5 Q4_K_M, 75 GiB of experts and a 33 GiB table) then read their table from the
-disk and crawl.
+(71.7 GiB of experts) froze the machine before 0011 and 0012; with them it starts (the table partly locked). Bigger ones
+(Swift-1.5 Q4_K_M, 75 GiB of experts and a 33 GiB table) then read their table from the disk and crawl (2 prompt tokens
+a second) unless `FNX_EXPERT_HOST_TRIM=1` (0014) gives most expert copies back once the engine is up.
 
 ## Apply and build
 
