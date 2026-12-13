@@ -81,7 +81,8 @@ ukisai's Swift-1.5 fine-tune, the same setup (0013; 1K / 8K / 32K):
 Every Swift-1.5 quant from IQ2_XXS to Q5_K_M runs this way on three RTX 3090s and 121 GiB of RAM; through the server's
 API (1K / 8K / 32K-token prompts) from 1,808 / 3,340 / 3,578 prompt and ~190-225 decode tokens/s for IQ2_XXS down to
 138 / 1,118 / 1,735 and ~95 for Q5_K_M, whose experts are 85.5 GiB. Q5_K_L (the same experts and a 50.7 GiB Q8_0 table)
-needs more than a 110 GiB memory limit there; Q6_K (101.4 GiB of experts) cannot be page-locked at all.
+runs too (124 / 1,021 / 1,728, ~95 decode) but peaks at 116 GiB of memory there; Q6_K (101.4 GiB of experts) cannot be
+page-locked at all.
 
 UD-Q3_K_XL and UD-IQ4_XS do not fit the three cards beside a 256K K/V pool: the engine keeps 4.5 and 8.6 GiB of their
 experts in RAM, which costs short prompts (the experts are copied in every prompt pass). Generation speed moves with how
