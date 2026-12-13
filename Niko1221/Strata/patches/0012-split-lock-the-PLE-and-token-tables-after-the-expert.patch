@@ -1,0 +1,116 @@
+From b9c4a5caf966832ef93e3138f611549e9b1462b2 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 07:59:31 +0100
+Subject: [PATCH 12/13] split: lock the PLE and token tables after the experts
+ are placed, in the RAM page-locked buffers leave
+
+The host-read tables (per_layer_token_embd, token_embd: 29.5 GB in Qwen3.8-Flash-Next's GGUFs, 54 GB in a Q8_0 one) were locked
+before the weights were read, with MemAvailable less a reserve as the budget. Then an expert cache's page-locked copy of every
+routed expert, which the engine needs, came after the lock, which is only a speed measure, and ran out first: on a 121 GiB PC a
+model with 63 GiB of routed experts beside a 27 GiB table (ukisai's Swift-1.5 IQ4_NL) cannot start that way.
+
+The tables are now locked once the weights are placed (and after place_experts for a lab worker), so the lock takes what the
+copies leave and locks part of the table when that is all there is (the rest is read into the page cache, as before when the
+budget was short). The budget also leaves out every CMA page (pinned_guard.hpp's cma_bytes): MemAvailable counts them, the
+engine's later page-locked buffers cannot use them. On a machine without CMA pages the budget is the one before; a model whose
+tables and experts fit locks everything, as before, only later in the start.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/memlock.hpp |  7 ++++++-
+ engine/src/split/src/model.cpp   | 33 ++++++++++++++++++++++----------
+ 2 files changed, 29 insertions(+), 11 deletions(-)
+
+diff --git a/engine/src/split/src/memlock.hpp b/engine/src/split/src/memlock.hpp
+index 43a3dcf80..a43b1ff76 100644
+--- a/engine/src/split/src/memlock.hpp
++++ b/engine/src/split/src/memlock.hpp
+@@ -31,6 +31,8 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "pinned_guard.hpp"
++
+ namespace fnx {
+ 
+ struct LockPart {
+@@ -120,7 +122,10 @@ inline LockEnv read_lock_env(uint64_t need) {
+         }
+     }
+     const uint64_t avail = proc_kib("/proc/meminfo", "MemAvailable") * 1024, total = proc_kib("/proc/meminfo", "MemTotal") * 1024;
+-    e.avail = avail ? avail : UINT64_MAX;   // no /proc/meminfo: no RAM cut
++    // less every CMA page (pinned_guard.hpp): MemAvailable counts them, the engine's page-locked buffers cannot use them, and locking into the RAM
++    // those still need would stop the start there (Kexec HandOver's scratch: 17.4 GiB of a 121 GiB PC on Ubuntu's 7.0 kernels)
++    const uint64_t cma = cma_bytes();
++    e.avail = avail ? (avail > cma ? avail - cma : 0) : UINT64_MAX;   // no /proc/meminfo: no RAM cut
+     e.reserve = std::max<uint64_t>(kLockReserveMinBytes, total / kLockReserveShareDiv);
+     return e;
+ #endif
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index 7634723e8..6163b55d9 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -231,6 +231,22 @@ std::string lock_tables(const std::vector<const Tensor*>& ts) {
+     return line;
+ }
+ 
++#if !FNX_27B
++// The PLE table and the token embedding, which the host gathers rows of every window (a row read from the disk costs milliseconds), locked in RAM as
++// far as the machine lets the engine. The PLE table first: the host reads about 24 scattered rows of it a token against one row of the token embedding,
++// so when only part fits it is the part that matters (measured on 2x A6000: with the unlocked pages dropped, locking the token embedding alone left
++// prompts at 160 tokens/s, 4K, against 2,996 locked). Called once the weights are placed: the routed experts' page-locked copies (an expert cache's)
++// are a need and the lock is a speed measure, so the lock takes what they leave. Locking first (as before) let the tables take the RAM the copies
++// then ran out of on a 121 GiB PC with a model with 63 GiB of routed experts beside a 27 GiB table (ukisai's Swift-1.5 IQ4_NL).
++void lock_host_tables(const Tensor* ple_table, const Tensor* tok_embd) {
++    const auto t0 = std::chrono::steady_clock::now();
++    const bool all = lock_tables({ple_table, tok_embd}).empty();
++    std::fprintf(stderr, "fnx: %s and %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
++                 (tok_embd->nbytes + ple_table->nbytes) / 1e9, all ? "locked" : "read",
++                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++}
++#endif
++
+ // the stager's groups for load_card: group l every tensor of layer l, group NL the output head's. The head is read
+ // through the page cache: the draft layer (Mtp) takes its rows of output.weight from the mapping after the load
+ std::vector<Stager::Group> stage_groups(const Gguf& g) {
+@@ -1367,16 +1383,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+     if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
+         throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
+     vocab = (int) tok_embd->ne[1];
+-    // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so keep them in RAM
+-    {
+-        const auto t0 = std::chrono::steady_clock::now();
+-        // the PLE table first: the host reads about 24 scattered rows of it a token against one row of the token embedding, so when only part fits it is the part
+-        // that matters (measured on 2x A6000: with the unlocked pages dropped, locking the token embedding alone left prompts at 160 tokens/s, 4K, against 2,996 locked)
+-        const bool all = lock_tables({ple_table, tok_embd}).empty();
+-        std::fprintf(stderr, "fnx: %s and %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
+-                     (tok_embd->nbytes + ple_table->nbytes) / 1e9, all ? "locked" : "read",
+-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+-    }
++    // the host gathers rows of these two every window: they are locked in RAM (lock_host_tables) once the weights are placed, below
+     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);
+     for (int64_t v : g.ia(p + "ple.head_offsets")) ple_off.push_back((uint64_t) v);
+     for (int64_t v : g.ia(p + "ple.head_vocab_sizes")) ple_vocab.push_back((uint64_t) v);
+@@ -1482,6 +1489,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+         if (!store) throw std::runtime_error("fnx: attaching needs the store the holder's memory is mapped in");
+         restore(*image, *store);
+         place_experts();
++#if !FNX_27B
++        lock_host_tables(ple_table, tok_embd);
++#endif
+         return;
+     }
+     if (how == Load::HOLD && !store) throw std::runtime_error("fnx: holding needs a store");
+@@ -1511,6 +1521,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+     if (cache < 0.05 * (disk + cache)) std::snprintf(rate, sizeof rate, " at %.2f GB/s", disk / st.read_seconds());
+     std::fprintf(stderr, "fnx: weights read in %.1f s of reading (%.1f GB from the disk%s, %.1f GB from the page cache), placed in %.1f s\n",
+                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++#if !FNX_27B
++    lock_host_tables(ple_table, tok_embd);
++#endif
+ }
+ 
+ void Model::choose_residency() {
+-- 
+2.53.0
+

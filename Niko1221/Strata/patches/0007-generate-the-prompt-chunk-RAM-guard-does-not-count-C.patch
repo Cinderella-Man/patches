@@ -1,7 +1,7 @@
 From 02040266a0416eeb5d48d5d4ea6cba98ae992fdd Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 21:08:53 +0100
-Subject: [PATCH 07/10] generate: the prompt-chunk RAM guard does not count CMA
+Subject: [PATCH 07/13] generate: the prompt-chunk RAM guard does not count CMA
  pages
 
 What a bigger prompt chunk adds is pinned (the stages' hand-off and PLE row buffers are cudaHostAlloc'd, the lent slots' experts

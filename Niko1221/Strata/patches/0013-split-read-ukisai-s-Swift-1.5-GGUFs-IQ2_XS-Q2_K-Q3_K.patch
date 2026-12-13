@@ -1,0 +1,965 @@
+From 9ddb3e60e571bc6478f3112a62a8218eedd3875b Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 07:59:50 +0100
+Subject: [PATCH 13/13] split: read ukisai's Swift-1.5 GGUFs (IQ2_XS, Q2_K,
+ Q3_K and Q4_1 routed experts, Q4_0 / Q4_1 / Q5_0 / Q5_1 PLE tables, K-quant
+ and i-quant dense tensors)
+
+ukisai's Swift-1.5 fine-tune of Qwen3.8-Flash-Next (ukisai/Swift-1.5-Qwen3.8-Flash-Next-GGUF) has the architecture the split engine
+reads, but its quants carry types it did not:
+
+- routed experts in IQ2_XS (IQ2_XS, IQ2_S), Q2_K (Q2_K, Q2_K_L), Q3_K (Q3_K_S, Q3_K_M, Q3_K_L, Q3_K_XL) and Q4_1 (six down layers of
+  Q4_0): ggml's decode dots (vecdotq.cuh's vec_dot_iq2_xs / q2_K / q3_K / q4_1_q8_1, the same arithmetic) in qdot.cuh, dispatched
+  in moe_mm, moe_gate_up and moe_mm_big, and prompt tiles in moe_mma_iq.cuh (ggml's dequantization, f32 products unfused, rounded
+  once to f16) for moe_mma; the shared expert joins the gate|up launch for them as for the other types;
+- dense matrices, shared experts, projections and token embeddings in Q2_K, Q3_K, Q4_1, Q5_0, Q5_1, IQ2_XXS, IQ2_XS, IQ2_S,
+  IQ3_XXS and IQ3_S: ggml's dequantize_row_* (ggml-quants.c) in tensor_convert.hpp, so the load-time conversion to Q8_0 / F32
+  takes them; it now runs for any file with a tensor the engine reads in another type (before: only for the IQ expert sets), so
+  Swift-1.5's Q2_K, Q3_K_M or IQ4_XS convert their token embedding and shared experts; a file whose tensors all have the
+  engine's types (UD-Q4_K_XL, Q8_0) is still not touched;
+- per_layer_token_embd tables in Q4_0 (Swift-1.5's Q2_K, Q3_K_*, IQ2_XXS, IQ2_XS, Q4_0), Q4_1 (Q4_1), Q5_0 (Q4_K_S, Q4_K_M) and
+  Q5_1 (Q5_K_S, Q5_K_M): the host's PLE gather reads them as ggml's dequantize_row_* do.
+
+tools/moe_tile_test runs the new tiles; terminal/tests/split/tile_check.py compares them with gguf-py.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/CMakeLists.txt         |   2 +-
+ engine/src/split/src/engine.cu          |  36 +++-
+ engine/src/split/src/gguf.cpp           |  18 +-
+ engine/src/split/src/gguf.hpp           |   2 +-
+ engine/src/split/src/kernels.cu         |  20 ++
+ engine/src/split/src/model.cpp          |   8 +-
+ engine/src/split/src/moe_mma.cu         |   4 +
+ engine/src/split/src/moe_mma_iq.cuh     | 172 ++++++++++++++++-
+ engine/src/split/src/qdot.cuh           | 208 +++++++++++++++++++-
+ engine/src/split/src/tensor_convert.hpp | 246 ++++++++++++++++++++++++
+ engine/src/split/tools/moe_tile_test.cu |   4 +
+ 11 files changed, 705 insertions(+), 15 deletions(-)
+
+diff --git a/engine/src/split/CMakeLists.txt b/engine/src/split/CMakeLists.txt
+index df6ff9f55..aca5feaea 100644
+--- a/engine/src/split/CMakeLists.txt
++++ b/engine/src/split/CMakeLists.txt
+@@ -191,7 +191,7 @@ if(STRATA_BUILD_TESTS)
+   endforeach()
+   # the load-time conversion's oracle tool (tests/split/convert_check.py compares its output with gguf-py on a real file; not a ctest)
+   add_executable(split_convert_dump ${_sp}/tools/convert_dump.cpp ${_sp}/src/gguf.cpp)
+-  target_include_directories(split_convert_dump PRIVATE ${_sp}/src ${_sp}/tools)
++  target_include_directories(split_convert_dump PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+   target_compile_definitions(split_convert_dump PRIVATE FNX_NCARD=${_n0} FNX_27B=0)
+   target_compile_features(split_convert_dump PRIVATE cxx_std_17)
+   set_target_properties(split_convert_dump PROPERTIES CUDA_ARCHITECTURES OFF)
+diff --git a/engine/src/split/src/engine.cu b/engine/src/split/src/engine.cu
+index 730c819ae..101302dd3 100644
+--- a/engine/src/split/src/engine.cu
++++ b/engine/src/split/src/engine.cu
+@@ -909,9 +909,41 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
+                         for (int j = 0; j < 32; ++j) dst[j] = d * (float) (int8_t) src[b * 34 + 2 + j];
+                         continue;
+                     }
+-                    std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL
++                    if (pt.type == T_Q4_1 || pt.type == T_Q5_0 || pt.type == T_Q5_1) {
++                        // ukisai's Swift-1.5 Q4_1 (Q4_1), Q4_K_S / Q4_K_M (Q5_0) and Q5_K_S / Q5_K_M (Q5_1) tables: ggml's dequantize_row_*
++                        const size_t bs = pt.type == T_Q4_1 ? 20 : pt.type == T_Q5_0 ? 22 : 24;
++                        const uint8_t* q = src + b * bs;
++                        uint16_t mh = 0;
++                        uint32_t qh = 0;
++                        std::memcpy(&dh, q, 2);
++                        if (pt.type != T_Q5_0) std::memcpy(&mh, q + 2, 2);
++                        if (pt.type != T_Q4_1) std::memcpy(&qh, q + (pt.type == T_Q5_0 ? 2 : 4), 4);
++                        const float d = h2f(dh), m = pt.type == T_Q5_0 ? 0.f : h2f(mh);
++                        const uint8_t* qs = q + (pt.type == T_Q4_1 ? 4 : pt.type == T_Q5_0 ? 6 : 8);
++                        for (int j = 0; j < 16; ++j) {
++                            const int h0 = pt.type == T_Q4_1 ? 0 : (int) (((qh >> j) << 4) & 0x10);
++                            const int h1 = pt.type == T_Q4_1 ? 0 : (int) ((qh >> (j + 12)) & 0x10);
++                            const int x0 = (qs[j] & 0x0F) | h0, x1 = (qs[j] >> 4) | h1;
++                            if (pt.type == T_Q5_0) {
++                                dst[j] = (float) (x0 - 16) * d;
++                                dst[j + 16] = (float) (x1 - 16) * d;
++                            } else {
++                                dst[j] = (float) x0 * d + m;
++                                dst[j + 16] = (float) x1 * d + m;
++                            }
++                        }
++                        continue;
++                    }
++                    std::memcpy(&dh, src + b * 18, 2);   // IQ4_NL, or Q4_0 (ukisai's Swift-1.5 Q2_K, Q3_K_M, Q4_0 ...): (q - 8) d
+                     const float d = h2f(dh);
+                     const uint8_t* qs = src + b * 18 + 2;
++                    if (pt.type == T_Q4_0) {
++                        for (int j = 0; j < 16; ++j) {
++                            dst[j] = d * (float) ((int) (qs[j] & 15) - 8);
++                            dst[j + 16] = d * (float) ((int) (qs[j] >> 4) - 8);
++                        }
++                        continue;
++                    }
+                     for (int j = 0; j < 16; ++j) {
+                         dst[j] = d * kv4[qs[j] & 15];
+                         dst[j + 16] = d * kv4[qs[j] >> 4];
+@@ -985,7 +1017,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
+     // (every expert type moe_gate_up handles; FNX_SH_FUSE=0 puts the non-Q4_K types back on the second stream)
+     static const bool sh_all = env_int("FNX_SH_FUSE", 1) != 0;
+-    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S || L.gu_e.type == T_IQ2_XXS || L.gu_e.type == T_Q5_0))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
++    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S || L.gu_e.type == T_IQ2_XXS || L.gu_e.type == T_Q5_0 || L.gu_e.type == T_IQ2_XS || L.gu_e.type == T_Q2_K || L.gu_e.type == T_Q3_K || L.gu_e.type == T_Q4_1))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+     if (!sh_in) {
+         ck(cudaEventRecord(b.fork, b.st), "fork");
+         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
+diff --git a/engine/src/split/src/gguf.cpp b/engine/src/split/src/gguf.cpp
+index 39651c342..937e62791 100644
+--- a/engine/src/split/src/gguf.cpp
++++ b/engine/src/split/src/gguf.cpp
+@@ -65,6 +65,7 @@ TypeInfo type_info(uint32_t t) {
+         case T_IQ3_S: return {256, 110};
+         case T_IQ2_S: return {256, 82};
+         case T_IQ2_XXS: return {256, 66};
++        case T_IQ2_XS: return {256, 74};
+         case T_IQ4_XS: return {256, 136};
+         case T_Q2_0: return {64, 18};
+         case T_Q2_0H: return {32, 10};
+@@ -150,15 +151,20 @@ Gguf::Gguf(const std::string& first) {
+ 
+ // A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,
+ // embeddings and projections in K-quants, IQ4_XS and BF16, which the engine does not read. Those are dequantized and written
+-// again as Q8_0 (F32 for the small ones), once, here; the routed experts are left as they are. A file without such experts
+-// (UD-Q4_K_XL, Q8_0) is not touched at all: the check below is the only difference for it.
++// again as Q8_0 (F32 for the small ones), once, here; the routed experts are left as they are. So does a file whose experts the
++// engine reads as they are but whose other tensors it does not (ukisai's Swift-1.5 Q2_K, Q3_K_M or IQ4_XS: Q2_K, Q3_K or IQ4_XS
++// token embeddings, Q4_K / Q5_0 / Q5_1 shared experts). A file whose tensors all have the engine's types already (UD-Q4_K_XL,
++// Q8_0) is not touched at all: the check below is the only difference for it.
+ void Gguf::convert_small_tensors() {
+-    bool mixed = false;
+-    for (const auto& kv : tensors_)
++    bool mixed = false, other = false;
++    for (const auto& kv : tensors_) {
+         mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0 ||
+-                 kv.second.type == T_IQ2_XXS;
++                 kv.second.type == T_IQ2_XXS || kv.second.type == T_IQ2_XS;
++        const uint32_t want = conv::wanted_type(kv.second.name);
++        other |= want != 0xFFFFFFFFu && want != kv.second.type;
++    }
+     iq_experts_ = mixed;
+-    if (!mixed) return;
++    if (!mixed && !other) return;
+     // #5800: every tensor is converted on its own (its own input, its own output vector), so the conversions run on several threads: one thread took 62 s of
+     // a 122 s cold load of the ISTA IQ3_S set on a 12-core Xeon.  The jobs and their output slots are made in the map's order first, so owned_ holds
+     // the same vectors in the same order as before and the bytes do not depend on the thread count.  STRATA_CONVERT_THREADS=1 is the old single-threaded loop.
+diff --git a/engine/src/split/src/gguf.hpp b/engine/src/split/src/gguf.hpp
+index f9be4d56e..937c87bf9 100644
+--- a/engine/src/split/src/gguf.hpp
++++ b/engine/src/split/src/gguf.hpp
+@@ -22,7 +22,7 @@ namespace fnx {
+ 
+ enum GgmlType : uint32_t {
+     T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q4_1 = 3, T_Q5_0 = 6, T_Q5_1 = 7, T_Q8_0 = 8, T_Q8_1 = 9, T_Q2_K = 10,
+-    T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_Q8_K = 15, T_IQ2_XXS = 16, T_IQ3_XXS = 18, T_IQ4_NL = 20, T_IQ3_S = 21, T_IQ2_S = 22,
++    T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_Q8_K = 15, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_IQ4_NL = 20, T_IQ3_S = 21, T_IQ2_S = 22,
+     T_IQ4_XS = 23, T_BF16 = 30, T_Q2_0 = 42,   // 42: Strata's 64-value 2-bit blocks (not in llama.cpp)
+     T_Q2_0H = 142,   // the split engine's own, never in a file: Strata's Q2_0 cut at load into 32-value halves (f16 d + 8 code bytes)
+ };
+diff --git a/engine/src/split/src/kernels.cu b/engine/src/split/src/kernels.cu
+index 77232cf99..314f65006 100644
+--- a/engine/src/split/src/kernels.cu
++++ b/engine/src/split/src/kernels.cu
+@@ -122,6 +122,10 @@ template <GgmlType type> __device__ __forceinline__ float vdot(const void* v, co
+     else if constexpr (type == T_Q5_0) return vec_dot_q5_0_q8_1(v, y, kbx, iqs);
+     else if constexpr (type == T_Q2_0H) return vec_dot_q2_0h_q8_1(v, y, kbx, iqs);
+     else if constexpr (type == T_IQ2_XXS) return vec_dot_iq2_xxs_q8_1(v, y, kbx, iqs);
++    else if constexpr (type == T_IQ2_XS) return vec_dot_iq2_xs_q8_1(v, y, kbx, iqs);
++    else if constexpr (type == T_Q2_K) return vec_dot_q2_K_q8_1(v, y, kbx, iqs);
++    else if constexpr (type == T_Q3_K) return vec_dot_q3_K_q8_1(v, y, kbx, iqs);
++    else if constexpr (type == T_Q4_1) return vec_dot_q4_1_q8_1(v, y, kbx, iqs);
+     else if constexpr (type == T_Q4_0) return vec_dot_q4_0_q8_1(v, y, kbx, iqs);
+     else if constexpr (type == T_Q6_K) return vec_dot_q6_K_q8_1(v, y, kbx, iqs);
+     else if constexpr (type == T_IQ4_NL) return vec_dot_iq4_nl_q8_1(v, y, kbx, iqs);
+@@ -151,6 +155,10 @@ template <GgmlType type> constexpr int vdr_of() {
+     else if constexpr (type == T_Q5_0) return VDR_Q5_0;
+     else if constexpr (type == T_Q2_0H) return VDR_Q2_0H;
+     else if constexpr (type == T_IQ2_XXS) return VDR_IQ2_XXS;
++    else if constexpr (type == T_IQ2_XS) return VDR_IQ2_XS;
++    else if constexpr (type == T_Q2_K) return VDR_Q2_K;
++    else if constexpr (type == T_Q3_K) return VDR_Q3_K;
++    else if constexpr (type == T_Q4_1) return VDR_Q4_1;
+     else if constexpr (type == T_Q4_0) return VDR_Q4_0;
+     else if constexpr (type == T_Q6_K) return VDR_Q6_K;
+     else if constexpr (type == T_IQ4_NL) return VDR_IQ4_NL;
+@@ -2178,6 +2186,10 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
+         case T_Q5_0: moe_launch<T_Q5_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_Q2_0H: moe_launch<T_Q2_0H>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_IQ2_XXS: moe_launch<T_IQ2_XXS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
++        case T_IQ2_XS: moe_launch<T_IQ2_XS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
++        case T_Q2_K: moe_launch<T_Q2_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
++        case T_Q3_K: moe_launch<T_Q3_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
++        case T_Q4_1: moe_launch<T_Q4_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_Q4_0: moe_launch<T_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_Q8_0: moe_launch<T_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_IQ4_NL: moe_launch<T_IQ4_NL>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+@@ -2229,6 +2241,10 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int
+         case T_Q5_0: gu_sd_launch<T_Q5_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_Q2_0H: gu_sd_launch<T_Q2_0H>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_IQ2_XXS: gu_sd_launch<T_IQ2_XXS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
++        case T_IQ2_XS: gu_sd_launch<T_IQ2_XS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
++        case T_Q2_K: gu_sd_launch<T_Q2_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
++        case T_Q3_K: gu_sd_launch<T_Q3_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
++        case T_Q4_1: gu_sd_launch<T_Q4_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_Q4_0: gu_sd_launch<T_Q4_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_Q8_0: gu_sd_launch<T_Q8_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_IQ4_NL: gu_sd_launch<T_IQ4_NL>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+@@ -2259,6 +2275,10 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
+         case T_Q5_0: moe_launch_big<T_Q5_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_Q2_0H: moe_launch_big<T_Q2_0H>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_IQ2_XXS: moe_launch_big<T_IQ2_XXS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
++        case T_IQ2_XS: moe_launch_big<T_IQ2_XS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
++        case T_Q2_K: moe_launch_big<T_Q2_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
++        case T_Q3_K: moe_launch_big<T_Q3_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
++        case T_Q4_1: moe_launch_big<T_Q4_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_Q4_0: moe_launch_big<T_Q4_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_Q8_0: moe_launch_big<T_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_IQ4_NL: moe_launch_big<T_IQ4_NL>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index 6163b55d9..f37facfc8 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -1300,7 +1300,8 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
+ // the cards (the app's rule, strata_control/split_engine.py, refuses it earlier; this is the same check for a start that skipped the rule). The
+ // server then starts the normal layer split. Q2_0 is not listed: the Gguf has already repacked it to Q4_0.
+ static void check_supported(const Gguf& g) {
+-    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q5_0, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S, T_IQ2_XXS, T_Q2_0H};
++    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q5_0, T_Q8_0, T_Q4_0, T_Q4_1, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S, T_IQ2_XXS,
++                           T_IQ2_XS, T_Q2_K, T_Q3_K, T_Q2_0H};
+     for (const auto& kv : g.tensors()) {
+         const std::string& n = kv.first;
+         if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;
+@@ -1380,8 +1381,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+ #else
+     ple_table = &g.t("per_layer_token_embd.weight");
+     if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
+-    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
+-        throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
++    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0 && ple_table->type != T_Q4_0 && ple_table->type != T_Q4_1 &&
++        ple_table->type != T_Q5_0 && ple_table->type != T_Q5_1)
++        throw std::runtime_error("fnx: per_layer_token_embd.weight is not IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 or Q8_0 (the host's PLE rows read those)");
+     vocab = (int) tok_embd->ne[1];
+     // the host gathers rows of these two every window: they are locked in RAM (lock_host_tables) once the weights are placed, below
+     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);
+diff --git a/engine/src/split/src/moe_mma.cu b/engine/src/split/src/moe_mma.cu
+index 93da3af75..8c8fa9a0f 100644
+--- a/engine/src/split/src/moe_mma.cu
++++ b/engine/src/split/src/moe_mma.cu
+@@ -51,6 +51,10 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
+         case T_Q5_0: mma_launch<T_Q5_0>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         case T_Q2_0H: mma_launch<T_Q2_0H>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         case T_IQ2_XXS: mma_launch<T_IQ2_XXS>(w, jobs, njobs, njobs_cap, x, out, s); break;
++        case T_IQ2_XS: mma_launch<T_IQ2_XS>(w, jobs, njobs, njobs_cap, x, out, s); break;
++        case T_Q2_K: mma_launch<T_Q2_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
++        case T_Q3_K: mma_launch<T_Q3_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
++        case T_Q4_1: mma_launch<T_Q4_1>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         default: throw std::runtime_error("moe_mma: expert type " + std::to_string(A.type) + " not handled");
+     }
+     ck_launch("moe_mma");
+diff --git a/engine/src/split/src/moe_mma_iq.cuh b/engine/src/split/src/moe_mma_iq.cuh
+index d4de51501..9bf2220fc 100644
+--- a/engine/src/split/src/moe_mma_iq.cuh
++++ b/engine/src/split/src/moe_mma_iq.cuh
+@@ -1,5 +1,6 @@
+ // The prompt path's weight tiles (moe_mma.cuh) for the 4-bit codebook and i-quant routed experts of the IQ3_S set: Q4_0 (what the Q2_0
+-// experts are repacked to at load, tensor_convert.hpp), IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, and Q5_0 and IQ2_XXS (Unsloth's UD sets). Each value is ggml's own dequantization
++// experts are repacked to at load, tensor_convert.hpp), IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, Q5_0 and IQ2_XXS (Unsloth's UD sets), and IQ2_XS, Q2_K, Q3_K
++// and Q4_1 (ukisai's Swift-1.5 sets). Each value is ggml's own dequantization
+ // (ggml-cuda/dequantize.cuh dequantize_*: the f32 product d * scale * grid * sign) rounded once to f16, so the f16 operands are the ones
+ // llama.cpp's cuBLAS path would have made. A thread takes one 32-value sub-block of a row per k-step (MM_TPR = 2 of them side by side
+ // in the step's 64 columns) like the Q5_1 and Q8_0 tiles; the 256-value types find theirs at (k0 % 256) / 32 + u in the block.
+@@ -331,3 +332,172 @@ template <> struct MmTile<T_IQ2_S> {
+         mq_put32(sw + r * MM_LD + u * 32, f);
+     }
+ };
++
++// IQ2_XS (the routed gate|up experts of ukisai's Swift-1.5 IQ2_XS and IQ2_S files): 74 bytes = d, qs[32] as u16, scales[8]; sub-block
++// ib is qs[4 ib .. 4 ib + 3]: each a 9-bit grid index (8 values) and a 7-bit sign code; groups 0-1 take scales[ib]'s low nibble,
++// 2-3 its high one (ggml dequantize_iq2_xs: d (0.5 + s) / 4)
++template <> struct MmTile<T_IQ2_XS> {
++    uint32_t dq, q01, q23, sc;
++    int ib;
++    bool live, item;
++    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
++        item = u * 32 < kc;
++        live = item && row < nrows;
++        ib = (k0 % 256) / 32 + u;
++        if (live) {
++            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 74;
++            dq = mq_ld16(b);
++            q01 = mq_ld32(b + 2 + 8 * ib);
++            q23 = mq_ld32(b + 6 + 8 * ib);
++            sc = b[66 + ib];
++        }
++    }
++    __device__ __forceinline__ void put(int, int, __half* sw) const {
++        if (!item) return;
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
++        if (!live) {
++            mq_zero32(sw + r * MM_LD + u * 32);
++            return;
++        }
++        float f[32];
++#pragma unroll
++        for (int il = 0; il < 4; ++il) {
++            const uint32_t q = ((il < 2 ? q01 : q23) >> (16 * (il % 2))) & 0xFFFF;
++            const uint64_t grid = iq2xs_grid[q & 511];
++            const float d = mq_half(dq) * (0.5f + (float) ((sc >> (4 * (il / 2))) & 0xF)) * 0.25f;
++            const uint32_t sb = ksigns_iq2xs[q >> 9];
++            mq_signed4(f + 8 * il, (uint32_t) grid, d, sb, 0);
++            mq_signed4(f + 8 * il + 4, (uint32_t) (grid >> 32), d, sb, 4);
++        }
++        mq_put32(sw + r * MM_LD + u * 32, f);
++    }
++};
++
++// Q2_K (the routed gate|up experts of ukisai's Swift-1.5 Q2_K and Q2_K_L files): 84 bytes = scales[16], qs[64], d, dmin. Value
++// 128 n + 32 g + l (n 0-1, g 0-3, l 0-31) is bits 2 g of qs[32 n + l], with scale byte scales[8 n + 2 g + l / 16] (low nibble: scale,
++// high: min): d * scale * q - dmin * min (ggml dequantize_q2_K, the products in that order, unfused)
++template <> struct MmTile<T_Q2_K> {
++    uint32_t q[8], sc, dm;
++    int ib;
++    bool live, item;
++    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
++        item = u * 32 < kc;
++        live = item && row < nrows;
++        ib = (k0 % 256) / 32 + u;
++        if (live) {
++            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 84;
++            const int n = ib / 4, g = ib % 4;
++#pragma unroll
++            for (int w = 0; w < 8; ++w) q[w] = mq_ld32(b + 16 + 32 * n + 4 * w);
++            sc = mq_ld16(b + 8 * n + 2 * g);
++            dm = mq_ld32(b + 80);
++        }
++    }
++    __device__ __forceinline__ void put(int, int, __half* sw) const {
++        if (!item) return;
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
++        if (!live) {
++            mq_zero32(sw + r * MM_LD + u * 32);
++            return;
++        }
++        const int g = ib % 4;
++        const float d = mq_half(dm & 0xFFFF), dmin = mq_half(dm >> 16);
++        float f[32];
++#pragma unroll
++        for (int l = 0; l < 32; ++l) {
++            const uint32_t s = (sc >> (8 * (l / 16))) & 0xFF;
++            const int code = (int) ((q[l / 4] >> (8 * (l % 4) + 2 * g)) & 3);
++            f[l] = __fsub_rn(__fmul_rn(__fmul_rn(d, (float) (s & 0xF)), (float) code), __fmul_rn(dmin, (float) (s >> 4)));
++        }
++        mq_put32(sw + r * MM_LD + u * 32, f);
++    }
++};
++
++// Q3_K (the routed gate|up experts of ukisai's Swift-1.5 Q3_K_S / M / L / XL files): 110 bytes = hmask[32], qs[64], scales[12], d.
++// Value 128 n + 32 j + l (n 0-1, j 0-3, l 0-31): low bits 2 j of qs[32 n + l], high bit 4 n + j of hmask[l] (clear: minus 4), times
++// d (s - 32) with s the 6-bit scale is = 8 n + 2 j + l / 16 (ggml dequantize_q3_K)
++template <> struct MmTile<T_Q3_K> {
++    uint32_t q[8], hm[8], dq;
++    int s0, s1, ib;
++    bool live, item;
++    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
++        item = u * 32 < kc;
++        live = item && row < nrows;
++        ib = (k0 % 256) / 32 + u;
++        if (live) {
++            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 110;
++            const int n = ib / 4, j = ib % 4;
++#pragma unroll
++            for (int w = 0; w < 8; ++w) {
++                q[w] = mq_ld32(b + 32 + 32 * n + 4 * w);
++                hm[w] = mq_ld32(b + 4 * w);
++            }
++            const uint8_t* scs = b + 96;
++            auto us = [&](int is) -> int {
++                return is < 4 ? (scs[is] & 0xF) | (((scs[is + 8] >> 0) & 3) << 4)
++                     : is < 8 ? (scs[is] & 0xF) | (((scs[is + 4] >> 2) & 3) << 4)
++                     : is < 12 ? (scs[is - 8] >> 4) | (((scs[is] >> 4) & 3) << 4)
++                               : (scs[is - 8] >> 4) | (((scs[is - 4] >> 6) & 3) << 4);
++            };
++            s0 = us(8 * n + 2 * j) - 32;
++            s1 = us(8 * n + 2 * j + 1) - 32;
++            dq = mq_ld16(b + 108);
++        }
++    }
++    __device__ __forceinline__ void put(int, int, __half* sw) const {
++        if (!item) return;
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
++        if (!live) {
++            mq_zero32(sw + r * MM_LD + u * 32);
++            return;
++        }
++        const int n = ib / 4, j = ib % 4;
++        const float d = mq_half(dq);
++        const float dl0 = __fmul_rn(d, (float) s0), dl1 = __fmul_rn(d, (float) s1);
++        float f[32];
++#pragma unroll
++        for (int l = 0; l < 32; ++l) {
++            const int lo = (int) ((q[l / 4] >> (8 * (l % 4) + 2 * j)) & 3);
++            const int hi = (int) ((hm[l / 4] >> (8 * (l % 4) + 4 * n + j)) & 1);
++            f[l] = __fmul_rn(l < 16 ? dl0 : dl1, (float) (lo - (hi ? 0 : 4)));
++        }
++        mq_put32(sw + r * MM_LD + u * 32, f);
++    }
++};
++
++// Q4_1 (the routed down experts of six layers of ukisai's Swift-1.5 Q4_0 file): 20 bytes = d, m, qs[16]; byte l holds value l (low
++// nibble) and l + 16 (high): d * q + m (ggml dequantize_q4_1, unfused)
++template <> struct MmTile<T_Q4_1> {
++    uint16_t v[10];
++    bool live, item;
++    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
++        item = u * 32 < kc;
++        live = item && row < nrows;
++        if (live) {
++            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 32 + u) * 20;
++#pragma unroll
++            for (int l = 0; l < 10; ++l) v[l] = (uint16_t) mq_ld16(b + 2 * l);
++        }
++    }
++    __device__ __forceinline__ void put(int, int, __half* sw) const {
++        if (!item) return;
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
++        if (!live) {
++            mq_zero32(sw + r * MM_LD + u * 32);
++            return;
++        }
++        const float d = mq_half(v[0]), m = mq_half(v[1]);
++        float f[32];
++#pragma unroll
++        for (int l = 0; l < 16; ++l) {
++            const uint32_t byte = (v[2 + l / 2] >> (8 * (l % 2))) & 0xFF;
++            f[l] = __fadd_rn(__fmul_rn(d, (float) (byte & 0xF)), m);
++            f[l + 16] = __fadd_rn(__fmul_rn(d, (float) (byte >> 4)), m);
++        }
++        mq_put32(sw + r * MM_LD + u * 32, f);
++    }
++};
+diff --git a/engine/src/split/src/qdot.cuh b/engine/src/split/src/qdot.cuh
+index dbc58afd2..43e98a071 100644
+--- a/engine/src/split/src/qdot.cuh
++++ b/engine/src/split/src/qdot.cuh
+@@ -107,10 +107,15 @@ template <> struct qtraits<T_IQ3_S>   { static constexpr int qk = QK_K;   static
+ template <> struct qtraits<T_IQ3_XXS> { static constexpr int qk = QK_K;   static constexpr int qi = QI3_XXS; };
+ template <> struct qtraits<T_IQ2_S>   { static constexpr int qk = QK_K;   static constexpr int qi = QI2_S; };
+ template <> struct qtraits<T_IQ2_XXS> { static constexpr int qk = QK_K;   static constexpr int qi = QI2_XXS; };
++template <> struct qtraits<T_IQ2_XS>  { static constexpr int qk = QK_K;   static constexpr int qi = QI2_XS; };
++template <> struct qtraits<T_Q2_K>    { static constexpr int qk = QK_K;   static constexpr int qi = QI2_K; };
++template <> struct qtraits<T_Q3_K>    { static constexpr int qk = QK_K;   static constexpr int qi = QI3_K; };
++template <> struct qtraits<T_Q4_1>    { static constexpr int qk = QK4_1;  static constexpr int qi = QI4_1; };
+ 
+ // VDR = vec dot ratio: contiguous ints one thread handles per call in the decode (MMVQ) kernels
+ constexpr int VDR_Q4_0 = 2, VDR_Q5_1 = 2, VDR_Q8_0 = 2, VDR_Q4_K = 2, VDR_Q5_K = 2, VDR_Q6_K = 1, VDR_IQ4_NL = 2, VDR_IQ4_XS = 4,
+-              VDR_IQ3_S = 2, VDR_IQ3_XXS = 2, VDR_IQ2_S = 2, VDR_Q5_0 = 2, VDR_IQ2_XXS = 2, VDR_Q2_0H = 2;
++              VDR_IQ3_S = 2, VDR_IQ3_XXS = 2, VDR_IQ2_S = 2, VDR_Q5_0 = 2, VDR_IQ2_XXS = 2, VDR_Q2_0H = 2,
++              VDR_IQ2_XS = 2, VDR_Q2_K = 1, VDR_Q3_K = 1, VDR_Q4_1 = 2;
+ 
+ // ---------------------------------------------------------------- helpers (vecdotq.cuh)
+ static __device__ __forceinline__ int get_int_b2(const void * x, const int & i32) {
+@@ -260,6 +265,97 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_imp
+     return sumi*d5d8 + m5s8 / (QI5_1 / vdr);
+ }
+ 
++// Q4_1, Q2_K and Q3_K (the routed experts of ukisai's Swift-1.5 Q4_0, Q2_K / Q2_K_L and Q3_K_S / M / L / XL files): ggml's
++// vec_dot_q4_1_q8_1_impl, vec_dot_q2_K_q8_1_impl_mmvq and vec_dot_q3_K_q8_1_impl_mmvq as they are (vecdotq.cuh; ggml_cuda_dp4a ->
++// qd_dp4a, __vsubss4 -> qd_vsubss4, FAST_FP16_AVAILABLE -> FNX_QD_FAST_FP16).
++template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_impl(
++    const int * v, const int * u, const half2 & dm4, const half2 & ds8) {
++
++    int sumi = 0;
++
++#pragma unroll
++    for (int i = 0; i < vdr; ++i) {
++        const int vi0 = (v[i] >> 0) & 0x0F0F0F0F;
++        const int vi1 = (v[i] >> 4) & 0x0F0F0F0F;
++
++        sumi = qd_dp4a(vi0, u[2*i+0], sumi);
++        sumi = qd_dp4a(vi1, u[2*i+1], sumi);
++    }
++
++#ifdef FNX_QD_FAST_FP16
++    const float2 tmp = __half22float2(__hmul2(dm4, ds8));
++    const float d4d8 = tmp.x;
++    const float m4s8 = tmp.y;
++#else
++    const float2 dm4f = __half22float2(dm4);
++    const float2 ds8f = __half22float2(ds8);
++    const float d4d8 = dm4f.x * ds8f.x;
++    const float m4s8 = dm4f.y * ds8f.y;
++#endif
++
++    // scale second part of sum by QI8_1/(vdr * QR4_1) to compensate for multiple threads adding it
++    return sumi * d4d8 + m4s8 / (QI8_1 / (vdr * QR4_1));
++}
++
++static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
++    const int & v, const int * __restrict__ u, const uint8_t * __restrict__ scales,
++    const half2 & dm2, const float * __restrict__ d8) {
++
++    float sumf_d = 0.0f;
++    float sumf_m = 0.0f;
++
++#pragma unroll
++    for (int i = 0; i < QR2_K; ++i) {
++        const int sc = scales[2*i];
++
++        const int vi = (v >> (2*i)) & 0x03030303;
++
++        sumf_d += d8[i] * (qd_dp4a(vi, u[i], 0) * (sc & 0xF)); // SIMD dot product
++
++        // fill int with 4x m
++        int m = sc >> 4;
++        m |= m <<  8;
++        m |= m << 16;
++        sumf_m += d8[i] * qd_dp4a(m, u[i], 0); // multiply constant q2_K part with sum of q8_1 values
++    }
++
++    const float2 dm2f = __half22float2(dm2);
++
++    return dm2f.x*sumf_d - dm2f.y*sumf_m;
++}
++
++static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
++    const int & vl, const int & vh, const int * __restrict__ u, const uint8_t * __restrict__ scales,
++    const int & scale_offset, const float & d3, const float * __restrict__ d8) {
++
++    float sumf = 0.0f;
++
++#pragma unroll
++    for (int i = 0; i < QR3_K; ++i) {
++        const int isc = scale_offset + 2*i;
++
++        const int isc_low = isc % (QK_K/32);
++        const int sc_shift_low = 4 * (isc / (QK_K/32));
++        const int sc_low  = (scales[isc_low] >> sc_shift_low) & 0xF;
++
++        const int isc_high = isc % (QK_K/64);
++        const int sc_shift_high = 2 * (isc / (QK_K/64));
++        const int sc_high = ((scales[(QK_K/32) + isc_high] >> sc_shift_high) & 3) << 4;
++
++        const int sc = (sc_low | sc_high) - 32;
++
++        const int vil = (vl >> (2*i)) & 0x03030303;
++
++        const int vih = ((vh >> i) << 2) & 0x04040404;
++
++        const int vi = qd_vsubss4(vil, vih);
++
++        sumf += d8[i] * (qd_dp4a(vi, u[i], 0) * sc); // SIMD dot product
++    }
++
++    return d3 * sumf;
++}
++
+ template <typename T, int vdr> static __device__ __forceinline__ T vec_dot_q8_0_q8_1_impl(
+     const int * v, const int * u, const T & d8_0, const T & d8_1) {
+ 
+@@ -653,6 +749,116 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
+     return d * sumi;
+ }
+ 
++// IQ2_XS (the routed gate|up experts of ukisai's Swift-1.5 IQ2_XS and IQ2_S files): ggml's vec_dot_iq2_xs_q8_1 (vecdotq.cuh;
++// ggml_cuda_dp4a -> qd_dp4a). CUDA only, like the other i-quant dots here.
++static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
++    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
++
++    const block_iq2_xs * bq2 = (const block_iq2_xs *) vbq + kbx;
++
++    const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
++    const uint16_t * q2 = (const uint16_t *) &q2_packed;
++    const int ls0 = bq2->scales[iqs/2] & 0x0F;
++    const int ls1 = bq2->scales[iqs/2] >> 4;
++
++    int sumi0 = 0;
++    int sumi1 = 0;
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l0/2] & 0x1FF];
++        const uint32_t signs = unpack_ksigns(q2[l0/2] >> 9);
++
++        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
++        const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
++        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
++
++        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
++        const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
++        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
++
++        if (l0 < 4) {
++            sumi0 = qd_dp4a(grid_l, u0, sumi0);
++            sumi0 = qd_dp4a(grid_h, u1, sumi0);
++        } else {
++            sumi1 = qd_dp4a(grid_l, u0, sumi1);
++            sumi1 = qd_dp4a(grid_h, u1, sumi1);
++        }
++    }
++    const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
++    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
++    return d * sumi;
++}
++
++// Q4_1, Q2_K, Q3_K: ggml's vec_dot_q4_1_q8_1, vec_dot_q2_K_q8_1 and vec_dot_q3_K_q8_1 (vecdotq.cuh), with the weight bytes read by
++// get_int_b2 (the 20- and 84-byte blocks of a card's slice are only sure of 2-byte alignment here)
++static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
++    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
++
++    const block_q4_1 * bq4_1 = (const block_q4_1 *) vbq + kbx;
++
++    int v[VDR_Q4_1];
++    int u[2*VDR_Q4_1];
++
++#pragma unroll
++    for (int i = 0; i < VDR_Q4_1; ++i) {
++        v[i]     = get_int_b2(bq4_1->qs, iqs + i);
++        u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
++        u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_1);
++    }
++
++    return fnx::vec_dot_q4_1_q8_1_impl<VDR_Q4_1>(v, u, bq4_1->dm, bq8_1->ds);
++}
++
++static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
++    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
++
++    const block_q2_K * bq2_K = (const block_q2_K *) vbq + kbx;
++
++    const int bq8_offset = QR2_K * (iqs / QI8_1);
++    const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1/2);
++
++    const uint8_t * scales = bq2_K->scales + scale_offset;
++
++    const int v = get_int_b2(bq2_K->qs, iqs);
++    int    u[QR2_K];
++    float d8[QR2_K];
++
++#pragma unroll
++    for (int i = 0; i < QR2_K; ++ i) {
++        u[i]  = get_int_b4(bq8_1[bq8_offset + i].qs, iqs % QI8_1);
++        d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
++    }
++
++    return fnx::vec_dot_q2_K_q8_1_impl_mmvq(v, u, scales, bq2_K->dm, d8);
++}
++
++static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
++    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
++
++    const block_q3_K * bq3_K = (const block_q3_K *) vbq + kbx;
++
++    const int bq8_offset = QR3_K * (iqs / (QI3_K/2));
++    const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1/2);
++
++    const float d = bq3_K->d;
++
++    const int vl = get_int_b2(bq3_K->qs, iqs);
++
++    // invert the mask with ~ so that a 0/1 results in 4/0 being subtracted
++    const int vh = ~get_int_b2(bq3_K->hmask, iqs % (QI3_K/2)) >> bq8_offset;
++
++    int    u[QR3_K];
++    float d8[QR3_K];
++
++#pragma unroll
++    for (int i = 0; i < QR3_K; ++i) {
++        u[i]  = get_int_b4(bq8_1[bq8_offset + i].qs, iqs % QI8_1);
++        d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
++    }
++
++    return fnx::vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, bq3_K->scales, scale_offset, d, d8);
++}
++
+ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
+     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+ 
+diff --git a/engine/src/split/src/tensor_convert.hpp b/engine/src/split/src/tensor_convert.hpp
+index 7c18f596d..7a3331e9b 100644
+--- a/engine/src/split/src/tensor_convert.hpp
++++ b/engine/src/split/src/tensor_convert.hpp
+@@ -17,6 +17,12 @@
+ 
+ #include "gguf.hpp"
+ 
++// ggml's block layouts and i-quant grids (iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid, iq3s_grid, ksigns_iq2xs, kmask_iq2xs), for the
++// dequantizers of the types ukisai's Swift-1.5 sets carry outside the routed experts
++#define GGML_COMMON_DECL_CPP
++#define GGML_COMMON_IMPL_CPP
++#include "strata/quant/strata-quant-common.h"
++
+ namespace fnx {
+ namespace conv {
+ 
+@@ -71,8 +77,248 @@ inline void scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+ }
+ 
+ // n values (a whole number of blocks) of `type` at `src`, as floats; throws on a type it has no reader for
++// ggml's dequantize_row_* (ggml-quants.c) for the types ukisai's Swift-1.5 GGUFs carry in their dense matrices, shared experts,
++// hyper-connection and PLE projections and token embeddings: Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S
++// (the same arithmetic in the same order; GGML_FP16_TO_FP32 -> h2f)
++inline void dequantize_swift(uint32_t type, const uint8_t* src, size_t k, float* y) {
++    // an f16 at byte off of a block: the d / m (d / dmin) pairs sit in a union whose members the C++ mode of the header names
++    // differently from the CUDA one, so they are read by offset (block_q4_1, block_q5_1: 0 and 2; block_q2_K: 80 and 82)
++    auto f16at = [](const void* blk, size_t off) { uint16_t h; std::memcpy(&h, (const uint8_t*) blk + off, 2); return h2f(h); };
++    switch (type) {
++    case T_Q4_1: {
++        const block_q4_1* x = (const block_q4_1*) src;
++        for (size_t i = 0; i < k / QK4_1; i++) {
++            const float d = f16at(x + i, 0), m = f16at(x + i, 2);
++            for (int j = 0; j < QK4_1 / 2; ++j) {
++                const int x0 = (x[i].qs[j] & 0x0F), x1 = (x[i].qs[j] >> 4);
++                y[i * QK4_1 + j + 0] = x0 * d + m;
++                y[i * QK4_1 + j + QK4_1 / 2] = x1 * d + m;
++            }
++        }
++        return;
++    }
++    case T_Q5_0: {
++        const block_q5_0* x = (const block_q5_0*) src;
++        for (size_t i = 0; i < k / QK5_0; i++) {
++            const float d = h2f(x[i].d);
++            uint32_t qh;
++            std::memcpy(&qh, x[i].qh, sizeof(qh));
++            for (int j = 0; j < QK5_0 / 2; ++j) {
++                const uint8_t xh_0 = ((qh >> (j + 0)) << 4) & 0x10;
++                const uint8_t xh_1 = ((qh >> (j + 12))) & 0x10;
++                const int32_t x0 = ((x[i].qs[j] & 0x0F) | xh_0) - 16;
++                const int32_t x1 = ((x[i].qs[j] >> 4) | xh_1) - 16;
++                y[i * QK5_0 + j + 0] = x0 * d;
++                y[i * QK5_0 + j + QK5_0 / 2] = x1 * d;
++            }
++        }
++        return;
++    }
++    case T_Q5_1: {
++        const block_q5_1* x = (const block_q5_1*) src;
++        for (size_t i = 0; i < k / QK5_1; i++) {
++            const float d = f16at(x + i, 0), m = f16at(x + i, 2);
++            uint32_t qh;
++            std::memcpy(&qh, x[i].qh, sizeof(qh));
++            for (int j = 0; j < QK5_1 / 2; ++j) {
++                const uint8_t xh_0 = ((qh >> (j + 0)) << 4) & 0x10;
++                const uint8_t xh_1 = ((qh >> (j + 12))) & 0x10;
++                const int x0 = (x[i].qs[j] & 0x0F) | xh_0;
++                const int x1 = (x[i].qs[j] >> 4) | xh_1;
++                y[i * QK5_1 + j + 0] = x0 * d + m;
++                y[i * QK5_1 + j + QK5_1 / 2] = x1 * d + m;
++            }
++        }
++        return;
++    }
++    case T_Q2_K: {
++        const block_q2_K* x = (const block_q2_K*) src;
++        for (size_t i = 0; i < k / QK_K; i++) {
++            const float d = f16at(x + i, 80), min = f16at(x + i, 82);
++            const uint8_t* q = x[i].qs;
++            int is = 0;
++            float dl, ml;
++            for (int n = 0; n < QK_K; n += 128) {
++                int shift = 0;
++                for (int j = 0; j < 4; ++j) {
++                    uint8_t sc = x[i].scales[is++];
++                    dl = d * (sc & 0xF); ml = min * (sc >> 4);
++                    for (int l = 0; l < 16; ++l) *y++ = dl * ((int8_t) ((q[l] >> shift) & 3)) - ml;
++                    sc = x[i].scales[is++];
++                    dl = d * (sc & 0xF); ml = min * (sc >> 4);
++                    for (int l = 0; l < 16; ++l) *y++ = dl * ((int8_t) ((q[l + 16] >> shift) & 3)) - ml;
++                    shift += 2;
++                }
++                q += 32;
++            }
++        }
++        return;
++    }
++    case T_Q3_K: {
++        const block_q3_K* x = (const block_q3_K*) src;
++        const uint32_t kmask1 = 0x03030303, kmask2 = 0x0f0f0f0f;
++        uint32_t aux[4];
++        const int8_t* scales = (const int8_t*) aux;
++        for (size_t i = 0; i < k / QK_K; i++) {
++            const float d_all = h2f(x[i].d);
++            const uint8_t* q = x[i].qs;
++            const uint8_t* hm = x[i].hmask;
++            uint8_t m = 1;
++            std::memcpy(aux, x[i].scales, 12);
++            const uint32_t tmp = aux[2];
++            aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
++            aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
++            aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
++            aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
++            int is = 0;
++            float dl;
++            for (int n = 0; n < QK_K; n += 128) {
++                int shift = 0;
++                for (int j = 0; j < 4; ++j) {
++                    dl = d_all * (scales[is++] - 32);
++                    for (int l = 0; l < 16; ++l) *y++ = dl * ((int8_t) ((q[l + 0] >> shift) & 3) - ((hm[l + 0] & m) ? 0 : 4));
++                    dl = d_all * (scales[is++] - 32);
++                    for (int l = 0; l < 16; ++l) *y++ = dl * ((int8_t) ((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4));
++                    shift += 2;
++                    m <<= 1;
++                }
++                q += 32;
++            }
++        }
++        return;
++    }
++    case T_IQ2_XXS: {
++        const block_iq2_xxs* x = (const block_iq2_xxs*) src;
++        uint32_t aux32[2];
++        const uint8_t* aux8 = (const uint8_t*) aux32;
++        for (size_t i = 0; i < k / QK_K; i++) {
++            const float d = h2f(x[i].d);
++            for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
++                std::memcpy(aux32, x[i].qs + 4 * ib32, 2 * sizeof(uint32_t));
++                const float db = d * (0.5f + (aux32[1] >> 28)) * 0.25f;
++                for (int l = 0; l < 4; ++l) {
++                    const uint8_t* grid = (const uint8_t*) (iq2xxs_grid + aux8[l]);
++                    const uint8_t signs = ksigns_iq2xs[(aux32[1] >> 7 * l) & 127];
++                    for (int j = 0; j < 8; ++j) y[j] = db * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
++                    y += 8;
++                }
++            }
++        }
++        return;
++    }
++    case T_IQ2_XS: {
++        const block_iq2_xs* x = (const block_iq2_xs*) src;
++        float db[2];
++        for (size_t i = 0; i < k / QK_K; i++) {
++            const float d = h2f(x[i].d);
++            for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
++                db[0] = d * (0.5f + (x[i].scales[ib32] & 0xf)) * 0.25f;
++                db[1] = d * (0.5f + (x[i].scales[ib32] >> 4)) * 0.25f;
++                for (int l = 0; l < 4; ++l) {
++                    const uint8_t* grid = (const uint8_t*) (iq2xs_grid + (x[i].qs[4 * ib32 + l] & 511));
++                    const uint8_t signs = ksigns_iq2xs[x[i].qs[4 * ib32 + l] >> 9];
++                    for (int j = 0; j < 8; ++j) y[j] = db[l / 2] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
++                    y += 8;
++                }
++            }
++        }
++        return;
++    }
++    case T_IQ2_S: {
++        const block_iq2_s* x = (const block_iq2_s*) src;
++        float db[2];
++        for (size_t i = 0; i < k / QK_K; i++) {
++            const float d = h2f(x[i].d);
++            const uint8_t* qs = x[i].qs;
++            const uint8_t* qh = x[i].qh;
++            const uint8_t* signs = qs + QK_K / 8;
++            for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
++                db[0] = d * (0.5f + (x[i].scales[ib32] & 0xf)) * 0.25f;
++                db[1] = d * (0.5f + (x[i].scales[ib32] >> 4)) * 0.25f;
++                for (int l = 0; l < 4; ++l) {
++                    const float dl = db[l / 2];
++                    const uint8_t* grid = (const uint8_t*) (iq2s_grid + (qs[l] | (qh[ib32] << (8 - 2 * l) & 0x300)));
++                    for (int j = 0; j < 8; ++j) y[j] = dl * grid[j] * (signs[l] & kmask_iq2xs[j] ? -1.f : 1.f);
++                    y += 8;
++                }
++                qs += 4;
++                signs += 4;
++            }
++        }
++        return;
++    }
++    case T_IQ3_XXS: {
++        const block_iq3_xxs* x = (const block_iq3_xxs*) src;
++        uint32_t aux32;
++        for (size_t i = 0; i < k / QK_K; i++) {
++            const float d = h2f(x[i].d);
++            const uint8_t* qs = x[i].qs;
++            const uint8_t* scales_and_signs = qs + QK_K / 4;
++            for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
++                std::memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(uint32_t));
++                const float db = d * (0.5f + (aux32 >> 28)) * 0.5f;
++                for (int l = 0; l < 4; ++l) {
++                    const uint8_t signs = ksigns_iq2xs[(aux32 >> 7 * l) & 127];
++                    const uint8_t* grid1 = (const uint8_t*) (iq3xxs_grid + qs[2 * l + 0]);
++                    const uint8_t* grid2 = (const uint8_t*) (iq3xxs_grid + qs[2 * l + 1]);
++                    for (int j = 0; j < 4; ++j) {
++                        y[j + 0] = db * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
++                        y[j + 4] = db * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
++                    }
++                    y += 8;
++                }
++                qs += 8;
++            }
++        }
++        return;
++    }
++    case T_IQ3_S: {
++        const block_iq3_s* x = (const block_iq3_s*) src;
++        for (size_t i = 0; i < k / QK_K; i++) {
++            const float d = h2f(x[i].d);
++            const uint8_t* qs = x[i].qs;
++            const uint8_t* qh = x[i].qh;
++            const uint8_t* signs = x[i].signs;
++            for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
++                const float db1 = d * (1 + 2 * (x[i].scales[ib32 / 2] & 0xf));
++                const float db2 = d * (1 + 2 * (x[i].scales[ib32 / 2] >> 4));
++                for (int l = 0; l < 4; ++l) {
++                    const uint8_t* grid1 = (const uint8_t*) (iq3s_grid + (qs[2 * l + 0] | ((qh[0] << (8 - 2 * l)) & 256)));
++                    const uint8_t* grid2 = (const uint8_t*) (iq3s_grid + (qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256)));
++                    for (int j = 0; j < 4; ++j) {
++                        y[j + 0] = db1 * grid1[j] * (signs[l] & kmask_iq2xs[j + 0] ? -1.f : 1.f);
++                        y[j + 4] = db1 * grid2[j] * (signs[l] & kmask_iq2xs[j + 4] ? -1.f : 1.f);
++                    }
++                    y += 8;
++                }
++                qs += 8;
++                signs += 4;
++                for (int l = 0; l < 4; ++l) {
++                    const uint8_t* grid1 = (const uint8_t*) (iq3s_grid + (qs[2 * l + 0] | ((qh[1] << (8 - 2 * l)) & 256)));
++                    const uint8_t* grid2 = (const uint8_t*) (iq3s_grid + (qs[2 * l + 1] | ((qh[1] << (7 - 2 * l)) & 256)));
++                    for (int j = 0; j < 4; ++j) {
++                        y[j + 0] = db2 * grid1[j] * (signs[l] & kmask_iq2xs[j + 0] ? -1.f : 1.f);
++                        y[j + 4] = db2 * grid2[j] * (signs[l] & kmask_iq2xs[j + 4] ? -1.f : 1.f);
++                    }
++                    y += 8;
++                }
++                qh += 2;
++                qs += 8;
++                signs += 4;
++            }
++        }
++        return;
++    }
++    }
++    throw std::runtime_error("convert: no dequantizer for ggml type " + std::to_string(type));
++}
++
+ inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
+     switch (type) {
++    case T_Q4_1: case T_Q5_0: case T_Q5_1: case T_Q2_K: case T_Q3_K:
++    case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S:
++        dequantize_swift(type, src, n, y);
++        return;
+     case T_F32: std::memcpy(y, src, n * 4); return;
+     case T_F16:
+         for (size_t i = 0; i < n; ++i) { uint16_t h; std::memcpy(&h, src + 2 * i, 2); y[i] = h2f(h); }
+diff --git a/engine/src/split/tools/moe_tile_test.cu b/engine/src/split/tools/moe_tile_test.cu
+index 947e04b81..643b310d3 100644
+--- a/engine/src/split/tools/moe_tile_test.cu
++++ b/engine/src/split/tools/moe_tile_test.cu
+@@ -108,6 +108,10 @@ int main(int argc, char** argv) {
+                     case T_IQ3_XXS: run<T_IQ3_XXS>(d_we, row_a, nrows, ncols, d_out); break;
+                     case T_IQ2_S: run<T_IQ2_S>(d_we, row_a, nrows, ncols, d_out); break;
+                     case T_IQ2_XXS: run<T_IQ2_XXS>(d_we, row_a, nrows, ncols, d_out); break;
++                    case T_IQ2_XS: run<T_IQ2_XS>(d_we, row_a, nrows, ncols, d_out); break;
++                    case T_Q2_K: run<T_Q2_K>(d_we, row_a, nrows, ncols, d_out); break;
++                    case T_Q3_K: run<T_Q3_K>(d_we, row_a, nrows, ncols, d_out); break;
++                    case T_Q4_1: run<T_Q4_1>(d_we, row_a, nrows, ncols, d_out); break;
+                     case T_Q5_0: run<T_Q5_0>(d_we, row_a, nrows, ncols, d_out); break;
+                     case T_Q2_0H: run<T_Q2_0H>(d_we, row_a, nrows, ncols, d_out); break;
+                     case T_Q4_K: run<T_Q4_K>(d_we, row_a, nrows, ncols, d_out); break;
+-- 
+2.53.0
+

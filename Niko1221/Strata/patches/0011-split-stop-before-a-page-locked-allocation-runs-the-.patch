@@ -1,0 +1,182 @@
+From 1bfe04ba3fefb3d1b9895ce1db0f6f12697a492f Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 07:59:12 +0100
+Subject: [PATCH 11/13] split: stop before a page-locked allocation runs the
+ lockable RAM out, instead of freezing Linux
+
+With an expert cache (the default: the arena, or FNX_EXPERT_RAM_GIB) the split engine keeps a page-locked copy of every
+routed expert in RAM, beside the Engram table it locks. When the RAM outside the CMA pages runs out during that, Linux
+neither fails cudaHostAlloc nor calls the OOM killer in time. On three RTX 3090s with 121 GiB of RAM (Ubuntu's 7.0 kernel,
+17.4 GiB of Kexec HandOver scratch as CMA pages, CmaTotal 0) Unsloth's UD-Q4_K_XL (71.7 GiB of routed experts) froze the
+machine until a power cycle; its MemAvailable sat at 17 GiB, all of it CMA pages that a long-term pin cannot use.
+
+Every page-locked allocation of 1 MiB or more (the experts' copies in model.cpp, halloc and hxalloc) now first checks
+that MemAvailable less every CMA page (/proc/zoneinfo's per-zone cma lines, or CmaTotal when larger) less the request
+stays above a reserve, FNX_LOCK_RESERVE_MIB (default 4096: the CUDA and NCCL buffers it does not see). Otherwise the
+start stops with a line that says what it needed, what was left and what to change. FNX_LOCK_CHECK=0 skips the check.
+Without the files nothing is checked.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/engine_parts.hpp |  4 ++
+ engine/src/split/src/model.cpp        |  2 +
+ engine/src/split/src/pinned_guard.hpp | 98 +++++++++++++++++++++++++++
+ 3 files changed, 104 insertions(+)
+ create mode 100644 engine/src/split/src/pinned_guard.hpp
+
+diff --git a/engine/src/split/src/engine_parts.hpp b/engine/src/split/src/engine_parts.hpp
+index 79ee37a60..da36b1b15 100644
+--- a/engine/src/split/src/engine_parts.hpp
++++ b/engine/src/split/src/engine_parts.hpp
+@@ -15,6 +15,8 @@
+ #include <string>
+ #include <vector>
+ 
++#include "pinned_guard.hpp"
++
+ #include "engine.hpp"
+ #if FNX_27B
+ #include "s27_impl.hpp"
+@@ -72,6 +74,7 @@ template <typename T> T* dalloc(size_t n) {
+ // n page-locked values every card can reach, released by ~Engine
+ template <typename T> T* halloc(size_t n) {
+     void* p = nullptr;
++    check_lockable(n * sizeof(T), "a page-locked buffer");
+     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable);
+     if (e != cudaSuccess) {
+         cudaGetLastError();
+@@ -86,6 +89,7 @@ template <typename T> T* halloc(size_t n) {
+ // (the exchange buffers between the cards); released by ~Engine
+ template <typename T> T* hxalloc(size_t n) {
+     void* p = nullptr;
++    check_lockable(n * sizeof(T), "an exchange buffer between the cards");
+     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
+     if (e != cudaSuccess) {
+         cudaGetLastError();
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index 325d2db01..7634723e8 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -3,6 +3,7 @@
+ #include "env.hpp"
+ #include "expert_residency.hpp"
+ #include "memlock.hpp"
++#include "pinned_guard.hpp"
+ #include "rope_gguf.hpp"
+ 
+ #include "store.hpp"
+@@ -291,6 +292,7 @@ struct Up {
+             return tmp.data();
+         }
+         void* hp = nullptr;
++        if (!store) check_lockable(bytes, "the routed experts' copy in RAM (card " + std::to_string(c.dev) + ")");
+         const cudaError_t err = store ? (hp = store->host(c.dev, bytes), cudaSuccess) : cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
+         if (err != cudaSuccess)
+             throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB of page-locked host memory for experts: " +
+diff --git a/engine/src/split/src/pinned_guard.hpp b/engine/src/split/src/pinned_guard.hpp
+new file mode 100644
+index 000000000..7b3f378d5
+--- /dev/null
++++ b/engine/src/split/src/pinned_guard.hpp
+@@ -0,0 +1,98 @@
++// A check before each page-locked host allocation of the split engine (Linux; header only).
++//
++// cudaHostAlloc pins its pages for good, and a long-term pin never stays on a CMA page, while MemAvailable counts the CMA
++// pages that are free or hold page cache. Kexec HandOver's scratch memory comes back to the kernel as such pages with
++// meminfo's CmaTotal at 0 (Ubuntu's 7.0 kernels: 17.4 GiB of a 121 GiB PC, in /proc/zoneinfo's per-zone `cma` lines).
++// When the RAM outside them runs out during a load, Linux neither fails the allocation nor calls the OOM killer in time:
++// on that PC, three RTX 3090s, the page-locked copy of every routed expert (an ExpertCache's; 71.7 GiB for Unsloth's
++// UD-Q4_K_XL) beside the locked Engram table froze the machine until a power cycle.
++//
++// So an allocation first checks the room: MemAvailable less every CMA page, less what it asks for, must stay above a
++// reserve (FNX_LOCK_RESERVE_MIB, default 4096: the CUDA and NCCL buffers this check does not see), or the engine stops
++// with a line that says what it needed and what was left. FNX_LOCK_CHECK=0 skips the check. Without the files (not Linux)
++// nothing is checked.
++#pragma once
++
++#include <cstddef>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++
++#ifndef _WIN32
++#include <unistd.h>
++#endif
++
++namespace fnx {
++
++// every CMA page, in bytes: the sum of /proc/zoneinfo's per-zone `cma` lines, or meminfo's CmaTotal when that is larger;
++// 0 without the files. Read once: the CMA areas do not change while the engine runs
++inline unsigned long long cma_bytes() {
++#ifdef _WIN32
++    return 0;
++#else
++    static const unsigned long long b = [] {
++        unsigned long long pages = 0, cma_total_kb = 0, v = 0;
++        char line[256];
++        if (std::FILE* f = std::fopen("/proc/zoneinfo", "r")) {
++            while (std::fgets(line, sizeof line, f))
++                if (std::sscanf(line, " cma %llu", &v) == 1) pages += v;
++            std::fclose(f);
++        }
++        if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
++            while (std::fgets(line, sizeof line, f))
++                if (std::sscanf(line, "CmaTotal: %llu kB", &v) == 1) cma_total_kb = v;
++            std::fclose(f);
++        }
++        const long page = sysconf(_SC_PAGESIZE);
++        const unsigned long long zones = pages * (unsigned long long) (page > 0 ? page : 4096);
++        return zones > cma_total_kb * 1024 ? zones : cma_total_kb * 1024;
++    }();
++    return b;
++#endif
++}
++
++// the RAM that page-locked allocations can still take: MemAvailable less every CMA page, in bytes (negative when the CMA
++// pages are more than MemAvailable); LLONG_MIN when /proc/meminfo is unreadable
++inline long long lockable_bytes() {
++#ifdef _WIN32
++    return -1LL - 0x7fffffffffffffffLL;
++#else
++    std::FILE* f = std::fopen("/proc/meminfo", "r");
++    if (!f) return -1LL - 0x7fffffffffffffffLL;
++    char line[256];
++    long long kb = -1;
++    while (std::fgets(line, sizeof line, f))
++        if (std::sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
++    std::fclose(f);
++    if (kb < 0) return -1LL - 0x7fffffffffffffffLL;
++    return kb * 1024 - (long long) cma_bytes();
++#endif
++}
++
++// throws, before a page-locked allocation of `bytes` (`what`: whose), when it would leave less than the reserve
++inline void check_lockable(size_t bytes, const std::string& what) {
++    static const bool on = [] {
++        const char* s = std::getenv("FNX_LOCK_CHECK");
++        return !(s && !std::strcmp(s, "0"));
++    }();
++    static const long long reserve = [] {
++        const char* s = std::getenv("FNX_LOCK_RESERVE_MIB");
++        const long long mib = s && *s ? std::atoll(s) : 4096;
++        return (mib < 0 ? 0 : mib) << 20;
++    }();
++    if (!on || bytes < (1u << 20)) return;
++    const long long room = lockable_bytes();
++    if (room == -1LL - 0x7fffffffffffffffLL || room - (long long) bytes >= reserve) return;
++    char msg[640];
++    std::snprintf(msg, sizeof msg,
++                  "fnx: %s needs %zu MiB of page-locked RAM, and only %lld MiB can still be locked (MemAvailable less %llu MiB of CMA "
++                  "pages, which page-locked memory cannot use), %lld MiB less than the %lld MiB the engine leaves free: stopped here, "
++                  "because running out of lockable RAM freezes Linux. Use a smaller model, FNX_ARENA=0 FNX_EXPERT_RAM_GIB=off when every "
++                  "expert fits in VRAM (no RAM copies), or free RAM. FNX_LOCK_RESERVE_MIB sets that reserve, FNX_LOCK_CHECK=0 skips the check",
++                  what.c_str(), bytes >> 20, room >> 20, cma_bytes() >> 20, (reserve - (room - (long long) bytes)) >> 20, reserve >> 20);
++    throw std::runtime_error(msg);
++}
++
++}  // namespace fnx
+-- 
+2.53.0
+

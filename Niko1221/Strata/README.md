@@ -4,8 +4,14 @@
 computes a share of every layer, so all of them work on every token), faster and with more models:
 
 - **Unsloth's smaller quants run on it at all.** Strata v0.2.30's split engine refuses Unsloth's UD-IQ4_XS, UD-Q3_K_XL,
-  UD-Q2_K_XL, UD-IQ2_XS and UD-Q2_0 files ("does not read this model's routed experts"); with 0008 they load, and
-  0009 keeps UD-Q2_0's 2-bit experts at 2.5 bits instead of 4.5 (about 8 GB less VRAM).
+  UD-Q2_K_XL, UD-IQ2_XS and UD-Q2_0 files ("does not read this model's routed experts"); with 0008 and 0010 they load,
+  and 0009 keeps UD-Q2_0's 2-bit experts at 2.5 bits instead of 4.5 (about 8 GB less VRAM).
+- **ukisai's Swift-1.5 fine-tune runs on it too** (0013): its quants carry Q2_K, Q3_K, IQ2_XS and Q4_1 experts, K-quant
+  and i-quant dense tensors and Q4_0 / Q4_1 / Q5_0 / Q5_1 per-layer tables, which the engine did not read.
+- **A model too big for your RAM no longer freezes the machine** (0011, 0012): the engine keeps a page-locked copy of
+  every routed expert in RAM; on Linux, running out of RAM that can be page-locked stalls the whole machine. Now the
+  start stops with a line saying how much it needed, and the per-layer table is locked only in the RAM the experts
+  leave.
 - **Prompts read 25-45 % faster** when the cards exchange their partial sums through NCCL (0001) instead of Strata's own
   exchange through system RAM: on three RTX 3090s an 8K prompt reads at about 3,500 tokens/s instead of 2,450.
 - **Generation about 7 % faster** when your driver lets the cards write into each other's memory (CUDA P2P): 0003 pushes
@@ -37,6 +43,10 @@ nearly so.
 | `0007-generate-the-prompt-chunk-RAM-guard-...` | Ubuntu's 7.0 kernels: Strata no longer counts 17 GiB of RAM it cannot pin (Niko1221/Strata#7589) | stable |
 | `0008-split-read-Unsloth-s-UD-IQ4_XS-...` | the split engine reads Unsloth's Q5_0 and IQ2_XXS experts: UD-IQ4_XS, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ2_XS and UD-Q2_0 load | new |
 | `0009-split-keep-Strata-s-Q2_0-routed-experts-...` | Strata's own 2-bit experts (in UD-Q2_0, UD-IQ2_XS, UD-Q2_K_XL, UD-IQ3_XXS) stay at 2.5 bits a value in VRAM instead of 4.5 | new |
+| `0010-split-up-to-16-expert-sizes-...` | the expert cache takes up to 16 expert sizes (Unsloth's UD-Q2_K_XL mixes more than the four it had room for) | new |
+| `0011-split-stop-before-a-page-locked-allocation-...` | every page-locked allocation first checks the RAM that can still be locked (MemAvailable less every CMA page) and stops the start with a clear line instead of freezing Linux; `FNX_LOCK_RESERVE_MIB`, `FNX_LOCK_CHECK=0` | new |
+| `0012-split-lock-the-PLE-and-token-tables-after-...` | the per-layer and token tables are locked after the experts' page-locked copy is made, in the RAM it leaves (CMA pages left out) | new |
+| `0013-split-read-ukisai-s-Swift-1.5-GGUFs-...` | ukisai's Swift-1.5 quants load: IQ2_XS, Q2_K, Q3_K and Q4_1 experts (decode dots and prompt tiles), K-quant / i-quant dense tensors, Q4_0 / Q4_1 / Q5_0 / Q5_1 per-layer tables | new |
 
 ## Measured
 
@@ -49,10 +59,24 @@ engine's own timings, the same prompts for every row.
 |---|---|---|---|
 | UD-Q2_0 (70.5 GB) | 0008, 0009 | 2,268 / 3,642 / 3,589 / 3,410 | 276 / 234 / 196 / 173 |
 | UD-IQ2_XS (75.8 GB) | 0008 | 2,265 / 3,625 / 3,638 / 3,445 | 208 / 222 / 183 / 159 |
+| UD-Q2_K_XL (79.6 GB) | 0008, 0010 | 2,212 / 3,222 / 3,504 / 3,370 | 254 / 243 / 180 / 172 |
 | UD-IQ3_XXS (83.6 GB) | (loads without them) | 2,263 / 3,613 / 3,628 / 3,446 | 294 / 199 / 193 / 164 |
+| UD-Q3_K_XL (89.5 GB) | 0008 | 1,392 / 3,460 / 3,484 / 3,320 | 221 / 189 / 175 / 163 |
+| UD-IQ4_XS (93.7 GB) | 0008 | 797 / 3,276 / 3,345 / 3,215 | 202 / 176 / 179 / 160 |
+| UD-Q4_K_XL (111.3 GB) | 0012 | 337 / 2,422 / - / - | 132 / 120 / - / - |
 
-UD-Q2_K_XL, UD-Q3_K_XL and UD-IQ4_XS load with 0008 and 0010 (UD-Q2_K_XL answered right; their speeds were not
-measured yet). Generation speed moves with how many drafted tokens the text accepts, so compare rows of one quant.
+ukisai's Swift-1.5 fine-tune, the same setup (0013; 1K / 8K / 32K):
+
+| Swift-1.5 quant (file size) | Prompt at 1K / 8K / 32K | Generation after it |
+|---|---|---|
+| IQ2_XXS (75.2 GB) | 2,262 / 3,514 / 3,654 | 260 / 254 / 166 |
+| Q2_K (80.9 GB) | 1,980 / 3,539 / 3,672 | 226 / 250 / 189 |
+| Q3_K_M (92.0 GB) | 536 / 2,930 / 3,276 | 189 / 186 / 150 |
+| IQ4_XS (97.7 GB) | 591 / 3,067 / 3,113 | 176 / 187 / 174 |
+
+UD-Q3_K_XL and UD-IQ4_XS do not fit the three cards beside a 256K K/V pool: the engine keeps 4.5 and 8.6 GiB of their
+experts in RAM, which costs short prompts (the experts are copied in every prompt pass). Generation speed moves with how
+many drafted tokens the text accepts, so compare rows of one quant.
 
 What each part adds, UD-IQ3_XXS, prompt tokens per second at 8K / 32K and generation at 8K:
 
@@ -66,10 +90,12 @@ What each part adds, UD-IQ3_XXS, prompt tokens per second at 8K / 32K and genera
 
 What did not help on these cards: two cards instead of three (UD-Q2_0: prompts 7-17 % and generation 11-16 % slower),
 Strata's MTP draft layer instead of DFlash2 (prompts 35 % slower), `--spec 4` / `--spec 8`, `--lookup 0`, larger
-prompt chunks. **A model that does not fit in the cards' memory needs a lot of RAM**: the split engine then keeps a
-pinned copy of every expert in RAM beside its 29.5 GB Engram table, so UD-Q4_K_XL (82.5 GB of weights) needs about
-115 GB of pinned memory; on this 121 GB machine the attempt froze it. Keep the experts' size plus 30 GB well below
-your RAM.
+prompt chunks. **The split engine needs RAM for every expert**: with its expert cache (the default) it keeps a
+page-locked copy of every routed expert in RAM beside the per-layer table, whatever the cards hold. On a 121 GiB machine
+whose kernel keeps 17.4 GiB that page-locked memory cannot use (Ubuntu's 7.0 kernels: Kexec HandOver's scratch), UD-Q4_K_XL
+(71.7 GiB of experts) froze the machine before 0011 and 0012; with them it starts (the table partly locked) and runs at
+the speeds above. Bigger ones (Swift-1.5 Q4_K_M, 75 GiB of experts and a 33 GiB table) then read their table from the
+disk and crawl.
 
 ## Apply and build
 
