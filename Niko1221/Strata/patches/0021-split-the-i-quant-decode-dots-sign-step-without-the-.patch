@@ -1,0 +1,234 @@
+From 6d456c68f4f3e9c1a4970b491155b19e26a8918c Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 05:48:52 +0100
+Subject: [PATCH 21/22] split: the i-quant decode dots' sign step without the
+ emulated SIMD intrinsics, and a gate|up kernel taking two weight rows a warp
+ (FNX_GU_TWO)
+
+The decode MoE kernels' i-quant weights (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S, qdot_split.cuh's wdec) put each grid value's signs
+on with ggml's __vcmpne4 / __vsub4, which sm_86 emulates with several integer instructions each. Nsight Compute on the gate|up kernel
+(k_moe_gu_sd, one card's 448 rows of IQ3_XXS experts, 6-row window) showed it bound by those integer steps (ALU pipe 62 %, DRAM 53 %).
+Every grid byte of these types is 1..62, so (g ^ 0xFF) + 1 negates a byte with no carry out of it: sgn4() spreads the 4 sign bits to
+the bytes with one multiply and mask and applies them with an xor and an add, the same integers in 5 instructions; ksigns8() is
+unpack_ksigns' byte without the broadcast.
+
+The gate|up kernel's remaining stall is the loads' latency (long scoreboard 44 %). k_moe_gu_sd2 lets a warp take two weight rows of the
+job at once (job_rows2: both rows' decodes go out together, each activation load serves both), 16 rows a block; windows of 2 rows or
+more use it (gu_sd_launch, and moe_launch's gate|up through it without the shared expert's blocks), one row stays on k_moe_gu_sd, which
+is faster there. Each row's sums keep job_rows' order, so the values are the same bits (checked on random experts of all five types and
+IQ4_XS, windows of 1-8 rows: 240 of 240 launches the same). FNX_GU_TWO=0 keeps k_moe_gu_sd at every window size.
+
+On one RTX 3090 (synthetic experts, random routing) the gate|up launch goes +14-33 % at 4-8 rows and +1-10 % at 2-3. In the engine
+(three 3090s, DFlash2 drafts) a decode round is ~90 % the verify window, much of it per round rather than per row, so the gain is
+smaller: GSQ-RCO IQ3_S decode +1.8-2.2 % (1K / 8K / 32K), UD-IQ3_XXS +0.3-1.3 %, the same tokens.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/moe.cuh        | 71 +++++++++++++++++++++++++++++
+ engine/src/split/src/qdot_split.cuh | 49 ++++++++++----------
+ 2 files changed, 95 insertions(+), 25 deletions(-)
+
+diff --git a/engine/src/split/src/moe.cuh b/engine/src/split/src/moe.cuh
+index ceebc681f..6a72ac4af 100644
+--- a/engine/src/split/src/moe.cuh
++++ b/engine/src/split/src/moe.cuh
+@@ -234,6 +234,32 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
+     }
+ }
+ 
++// job_rows for two weight rows of the job at once (row_a apart; the second is skipped when !live2): the weights' decodes of both rows go out
++// together and each activation load serves both. Each row's sums run in job_rows' order (lane gl: blocks gl / per_block, + bpi, ...), so
++// the values are its bits
++template <GgmlType type, int TT>
++__device__ __forceinline__ void job_rows2(const char* wr, size_t row_a, bool live2, int ncols, int n, const block_q8_1* y, const int* ys,
++                                          int y_stride, float* tmp0, float* tmp1) {
++    constexpr int qk = qtraits<type>::qk, qi = qtraits<type>::qi, vdr = vdr_of<type>();
++    constexpr int per_block = qi / vdr;
++    static_assert(32 % per_block == 0, "32 lanes must cover a block");
++    constexpr int bpi = 32 / per_block;
++    const int gl = threadIdx.x % 32, bpr = ncols / qk;
++    const char* wr1 = live2 ? wr + row_a : wr;
++#pragma unroll 1
++    for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
++        const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
++        const WSplit w0 = wdec<type>(wr, kbx, kqs), w1 = wdec<type>(wr1, kbx, kqs);
++#pragma unroll
++        for (int j = 0; j < TT; ++j)
++            if (j < n) {
++                const block_q8_1* yy = y + (size_t) ys[j] * y_stride + kby;
++                tmp0[j] += wdot<type>(w0, yy, kqs);
++                tmp1[j] += wdot<type>(w1, yy, kqs);
++            }
++    }
++}
++
+ // TT: the most rows a job has in this launch (the window's T): the loop unrolls that far, not to MAXT
+ template <int G, int TT = MAXT>
+ __device__ __forceinline__ void job_store(const float* tmp, int n, bool live, int row, const int* outs, float* out, int out_stride) {
+@@ -542,9 +568,47 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __
+     job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.ostride);
+ }
+ 
++// k_moe_gu_sd for windows of 2 rows or more (2026-12-14, on RTX 3090s): a warp takes two weight rows of the job at once (job_rows2), a
++// block GU2_ROWS rows. The i-quant decodes are bound by their integer steps and the loads' latency, which two rows overlap: +14-33 % at
++// 4-8 rows, +1-10 % at 2-3 (one row: slower, so k_moe_gu_sd keeps it). The same bits as k_moe_gu_sd
++constexpr int GU2_ROWS = Q8S_THREADS / 32 * 2;
++template <GgmlType TA, int TT>
++__global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd2(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
++                                                          const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd, int sd_rows) {
++    if ((int) blockIdx.y < sd_rows) {
++        shexp_down_blocks<TT>(sd, blockIdx.y * gridDim.x + blockIdx.x, sd_rows * gridDim.x);
++        return;
++    }
++    const int ji = blockIdx.y - sd_rows;
++    if (ji >= *njobs) return;
++    __shared__ Job jb;
++    if (threadIdx.x < (int) (sizeof(Job) / 4)) reinterpret_cast<int*>(&jb)[threadIdx.x] = reinterpret_cast<const int*>(jobs + ji)[threadIdx.x];
++    __syncthreads();
++    const int r0 = blockIdx.x * GU2_ROWS + (threadIdx.x >> 5) * 2;
++    if (r0 >= w.nrows) return;
++    const bool live2 = r0 + 1 < w.nrows;
++    float tmp0[TT] = {}, tmp1[TT] = {};
++    job_rows2<TA, TT>(moe_expert(w, jb.w) + (size_t) r0 * w.row_a, w.row_a, live2, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp0, tmp1);
++    job_store<32, TT>(tmp0, jb.n, true, r0, jb.out, out, w.ostride);
++    job_store<32, TT>(tmp1, jb.n, live2, r0 + 1, jb.out, out, w.ostride);
++}
++
+ template <GgmlType TA>
+ void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out, cudaStream_t s, const ShexpDown& sd) {
+     if (moe_g<TA>(w.ncols) != 32) throw std::runtime_error("moe gate|up: only 32 lanes a row are compiled (rows of N columns)");
++    static const bool two = env_int("FNX_GU_TWO", 1) != 0;   // 0: k_moe_gu_sd at every T (A/B; the same bits)
++    if constexpr (has_wsplit<TA>()) if (two && T >= 2) {   // (the types with a split decode: wdec)
++        const int gx = (w.nrows + GU2_ROWS - 1) / GU2_ROWS, sd_blocks = (sd.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
++        const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
++        const dim3 grid(gx, njobs_max + sd_rows);
++#define FNX_GS2(t) case t: k_moe_gu_sd2<TA, t><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); return;
++        switch (T) {
++            FNX_GS2(2) FNX_GS2(3) FNX_GS2(4) FNX_GS2(5) FNX_GS2(6) FNX_GS2(7) FNX_GS2(8)
++            FNX_GS2(9) FNX_GS2(10) FNX_GS2(11) FNX_GS2(12) FNX_GS2(13) FNX_GS2(14) FNX_GS2(15) FNX_GS2(16)
++            default: throw std::runtime_error("moe gate|up (shared expert): T out of range");
++        }
++#undef FNX_GS2
++    }
+     const int gx = (w.nrows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32), sd_blocks = (sd.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
+     const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
+     const dim3 grid(gx, njobs_max + sd_rows);
+@@ -581,6 +645,13 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
+         throw std::runtime_error("moe gate|up: Q4_K runs gu_q4k_launch");
+     } else {
+         if (moe_g<TA>(w.ncols) != 32) throw std::runtime_error("moe gate|up: only 32 lanes a row are compiled (rows of N columns)");
++        if constexpr (has_wsplit<TA>()) {
++            static const bool two = env_int("FNX_GU_TWO", 1) != 0;
++            if (two && T >= 2) {   // the two-row kernel without the shared expert's blocks (the same bits)
++                gu_sd_launch<TA>(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, out, s, ShexpDown{});
++                return;
++            }
++        }
+         const dim3 grid((w.nrows + MMVQ_THREADS / 32 - 1) / (MMVQ_THREADS / 32), njobs_max);
+         gu_launch<TA, 32>(T, grid, s, w, jobs, njobs, (const block_q8_1*) in, out);
+     }
+diff --git a/engine/src/split/src/qdot_split.cuh b/engine/src/split/src/qdot_split.cuh
+index 13aac8be9..7bdae113b 100644
+--- a/engine/src/split/src/qdot_split.cuh
++++ b/engine/src/split/src/qdot_split.cuh
+@@ -2,6 +2,7 @@
+ // weight block (grid lookups, sign expansion: most of its work) and then takes 8 dp4a with one activation row. A job holds up to T rows of the
+ // same expert, and job_rows called the dot once per row, decoding the same weights T times. wdec_* does the decoding once; wdot_* the dp4a and
+ // the scaling for one row, in the same order and with the same integer and float steps as the whole dot, so every row's value is the same bits.
++// (wdec_*'s sign step reaches the same integers as ggml's __vcmpne4 / __vsub4 by cheaper steps: sgn4 below.)
+ namespace {
+ 
+ template <GgmlType T> constexpr bool has_wsplit() {
+@@ -20,6 +21,16 @@ struct WSplit {
+ };
+ 
+ template <GgmlType T> __device__ __forceinline__ WSplit wdec(const void* __restrict__ vbq, int kbx, int iqs);
++
++// The sign step without __vcmpne4 / __vsub4 (sm_86 emulates each with several instructions; the decode MoE kernels are bound by these
++// integer steps): byte k of g negated where bit k of nib (< 16) is set. (g ^ 0xFF) + 1 is -g in a byte with no carry out of it when the
++// byte is not 0, and every grid byte of these types is 1..62, so the integers are those of the vsub4 of (g ^ m, m) with m the vcmpne4 mask
++__device__ __forceinline__ int sgn4(int g, uint32_t nib) {
++    const uint32_t p = (nib * 0x00204081u) & 0x01010101u;   // bit k of nib to bit 8 k
++    return (int) (((uint32_t) g ^ (p * 0xFFu)) + p);
++}
++// unpack_ksigns' 8 signs as one byte (bit 7: the parity of the 7 below; v's own bit 7 is cancelled as there)
++__device__ __forceinline__ uint32_t ksigns8(uint8_t v) { return (uint32_t) v ^ (uint32_t) (__popc(v) & 1) << 7; }
+ template <GgmlType T> __device__ __forceinline__ float wdot(const WSplit& s, const block_q8_1* __restrict__ bq8_1, int iqs);
+ 
+ // IQ2_XXS (vec_dot_iq2_xxs_q8_1)
+@@ -32,11 +43,9 @@ template <> __device__ __forceinline__ WSplit wdec<T_IQ2_XXS>(const void* __rest
+ #pragma unroll
+     for (int k0 = 0; k0 < 8; k0 += 2) {
+         const uint2 grid_pos = ((const uint2*) iq2xxs_grid)[aux8[k0 / 2]];
+-        const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
+-        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+-        s.w[k0] = __vsub4(grid_pos.x ^ signs0, signs0);
+-        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+-        s.w[k0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
++        const uint32_t sg = ksigns8((uint8_t) (aux32 >> (7 * k0 / 2)));
++        s.w[k0] = sgn4(grid_pos.x, sg & 0xF);
++        s.w[k0 + 1] = sgn4(grid_pos.y, sg >> 4);
+     }
+     s.a = aux32 >> 27 | 1;
+     s.b = 0;
+@@ -64,11 +73,9 @@ template <> __device__ __forceinline__ WSplit wdec<T_IQ2_XS>(const void* __restr
+ #pragma unroll
+     for (int l0 = 0; l0 < 8; l0 += 2) {
+         const uint2 grid_pos = ((const uint2*) iq2xs_grid)[q2[l0 / 2] & 0x1FF];
+-        const uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
+-        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+-        s.w[l0] = __vsub4(grid_pos.x ^ signs0, signs0);
+-        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+-        s.w[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
++        const uint32_t sg = ksigns8((uint8_t) (q2[l0 / 2] >> 9));
++        s.w[l0] = sgn4(grid_pos.x, sg & 0xF);
++        s.w[l0 + 1] = sgn4(grid_pos.y, sg >> 4);
+     }
+     s.a = bq2->scales[iqs / 2] & 0x0F;
+     s.b = bq2->scales[iqs / 2] >> 4;
+@@ -108,10 +115,8 @@ template <> __device__ __forceinline__ WSplit wdec<T_IQ2_S>(const void* __restri
+ #pragma unroll
+     for (int l0 = 0; l0 < 8; l0 += 2) {
+         const int* grid_pos = (const int*) (iq2s_grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
+-        const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
+-        const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
+-        s.w[l0] = __vsub4(grid_pos[0] ^ signs0, signs0);
+-        s.w[l0 + 1] = __vsub4(grid_pos[1] ^ signs1, signs1);
++        s.w[l0] = sgn4(grid_pos[0], signs_packed_8[l0 / 2] & 0xF);
++        s.w[l0 + 1] = sgn4(grid_pos[1], signs_packed_8[l0 / 2] >> 4);
+     }
+     s.a = bq2->scales[iqs / 2] & 0x0F;
+     s.b = bq2->scales[iqs / 2] >> 4;
+@@ -129,12 +134,9 @@ template <> __device__ __forceinline__ WSplit wdec<T_IQ3_XXS>(const void* __rest
+     WSplit s;
+ #pragma unroll
+     for (int l0 = 0; l0 < 8; l0 += 2) {
+-        const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
+-        const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
+-        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+-        s.w[l0] = __vsub4(grid_pos.x ^ signs0, signs0);
+-        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+-        s.w[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
++        const uint32_t sg = ksigns8((uint8_t) (aux32 >> (7 * l0 / 2)));
++        s.w[l0] = sgn4(iq3xxs_grid[q3[l0 + 0]], sg & 0xF);
++        s.w[l0 + 1] = sgn4(iq3xxs_grid[q3[l0 + 1]], sg >> 4);
+     }
+     s.a = aux32 >> 28;
+     s.b = 0;
+@@ -164,11 +166,8 @@ template <> __device__ __forceinline__ WSplit wdec<T_IQ3_S>(const void* __restri
+     WSplit s;
+ #pragma unroll
+     for (int l0 = 0; l0 < 8; l0 += 2) {
+-        const int2 grid_pos = make_int2(iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)], iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+-        const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
+-        const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
+-        s.w[l0] = __vsub4(grid_pos.x ^ signs0, signs0);
+-        s.w[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
++        s.w[l0] = sgn4(iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)], signs_packed_8[l0 / 2] & 0xF);
++        s.w[l0 + 1] = sgn4(iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)], signs_packed_8[l0 / 2] >> 4);
+     }
+     s.a = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+     s.b = 0;
+-- 
+2.53.0
+

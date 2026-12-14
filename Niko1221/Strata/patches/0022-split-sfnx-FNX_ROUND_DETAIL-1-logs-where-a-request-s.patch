@@ -1,0 +1,35 @@
+From d0c1cdb4259ca99d8d621f332ac13df1bcf62586 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 05:48:52 +0100
+Subject: [PATCH 22/22] split: sfnx FNX_ROUND_DETAIL=1 logs where a request's
+ decode rounds went
+
+After each request's line, a second one with the mean verify time per round (wall, the slowest card's GPU time between the window's
+events, and the launch call's own time), the drafter's (DFlash2 or the draft layer), the commit's and the session's remainder. On three
+RTX 3090s with DFlash2 it showed a round as ~90 % verify window (11-14 ms) and ~10 % drafter (1.4 ms), the host's own steps under
+0.05 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/tools/sfnx.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/engine/src/split/tools/sfnx.cpp b/engine/src/split/tools/sfnx.cpp
+index badc75b78..2c3c2f434 100644
+--- a/engine/src/split/tools/sfnx.cpp
++++ b/engine/src/split/tools/sfnx.cpp
+@@ -864,6 +864,11 @@ struct Server {
+                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
+                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
+                      st.decode_ms / std::max(1, st.rounds));
++        static const bool detail = fnx::env_flag("FNX_ROUND_DETAIL");   // where a decode round's time goes (diagnostics)
++        if (detail && st.rounds > 0)
++            std::fprintf(stderr, "sfnx: slot %d: a round: verify %.2f ms (GPU %.2f, launch %.2f), drafter %.2f ms, commit %.2f, the session's own %.2f\n",
++                         slot, st.verify_ms / st.rounds, st.verify_gpu_ms / st.rounds, st.launch_ms / st.rounds, st.draft_ms / st.rounds,
++                         st.commit_ms / st.rounds, (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / st.rounds);
+         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
+         save_routes();
+     }
+-- 
+2.53.0
+

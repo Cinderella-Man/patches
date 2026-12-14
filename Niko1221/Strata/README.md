@@ -11,10 +11,11 @@ computes a share of every layer, so all of them work on every token), faster and
 - **bartowski's quants run on it too** (0015): llama.cpp's quantizer gives some layers' up experts another type than their
   gate (Q4_K_M: Q6_K up beside Q4_K gate) and keeps the model's MTP layer in the file; the engine refused both. Now such a
   layer runs its gate and up as two launches into the same buffer, Q6_K experts are read, and the MTP layer is skipped.
-- **Faster on three power-capped RTX 3090s** (0016-0018 and 0020, on by default): the decode MoE kernels decode each i-quant weight
-  block once for all of a job's rows (decode rounds 2-5 % shorter), the pushed window sums carry half the bytes, timestamps on the
-  prompt sums' stream make 8K-32K prompts 3-4 % faster (all three: the same tokens), and the prompt attention's partials cross the
-  cards in fp16 (+3.4-3.9 %, one more fp16 rounding). 0018 also adds `FNX_PF_TRACE`, a per-pass trace of the prompt's exchanges.
+- **Faster on three power-capped RTX 3090s** (0016-0018, 0020 and 0021, on by default): the decode MoE kernels decode each
+  i-quant weight block once for all of a job's rows, with a cheaper sign step and two weight rows a warp (decode rounds 3-8 %
+  shorter in all), the pushed window sums carry half the bytes, timestamps on the prompt sums' stream make 8K-32K prompts 3-4 %
+  faster (all of these: the same tokens), and the prompt attention's partials cross the cards in fp16 (+3.4-3.9 %, one more fp16
+  rounding). 0018 also adds `FNX_PF_TRACE`, a per-pass trace of the prompt's exchanges, and 0022 `FNX_ROUND_DETAIL`.
 - **Models bigger than your RAM's share for experts run at all** (0014, opt-in): Swift-1.5 Q4_K_M (75 GiB of experts)
   went from 2 to 244 / 1,362 / 2,361 prompt tokens/s at 1K / 8K / 32K on three RTX 3090s and 121 GiB of RAM.
 - **A model too big for your RAM no longer freezes the machine** (0011, 0012): the engine keeps a page-locked copy of
@@ -63,6 +64,8 @@ nearly so.
 | `0018-split-timestamps-on-the-prompt-sums-stream-...` | `FNX_PF_RING_MARK` (default 2): timing events on the prompt sums' stream around each sum, +3-4 % on 8K-32K prompts with NCCL, the same tokens; `FNX_PF_TRACE=1/2`: the sums' and the stream's times per pass | new |
 | `0019-split-FNX_FF_SPLIT-...` | `FNX_FF_SPLIT=a,b,c`: the cards' FF slices in 32-value blocks (a tool; the even split stayed fastest on three RTX 3090s) | new, opt-in |
 | `0020-split-the-prompt-attention-s-partials-cross-the-...` | the prompt attention's partials cross the cards as fp16 outputs (520 instead of 1,032 bytes a row and head): with one card on PCIe 4.0 x4, 8K-64K prompts +3.4-3.9 %; at most one more fp16 rounding of the attention output, the same tokens in 4 of 5 requests (`FNX_PF_ATT_F16=0` for the fp32 partials); `FNX_PF_TRACE` also times the attention exchange | new |
+| `0021-split-the-i-quant-decode-dots-sign-step-...` | the i-quant decode dots put the grid values' signs on in 5 integer instructions instead of the emulated `__vcmpne4` / `__vsub4` (the same integers: every grid byte is non-zero), and windows of 2+ rows run a gate\|up kernel taking two weight rows a warp: the kernel +14-33 % at 4-8 rows on an RTX 3090, decode +1.8-2.2 % on GSQ-RCO IQ3_S and +0.3-1.3 % on UD-IQ3_XXS, the same bits (`FNX_GU_TWO=0` for the one-row kernel) | new |
+| `0022-split-sfnx-FNX_ROUND_DETAIL-1-...` | `FNX_ROUND_DETAIL=1`: the server logs per request where a decode round went (verify window, drafter, commit, the session's own) | new, opt-in |
 
 ## Measured
 
