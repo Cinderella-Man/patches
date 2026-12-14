@@ -1,0 +1,384 @@
+From 4459ccc87f5168f4e9468bf4a0366cf66cafb4ff Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:03:48 +0100
+Subject: [PATCH 16/19] split: the decode MoE kernels decode an i-quant weight
+ block once for all of a job's rows
+
+A decode job holds up to T rows (a window's tokens) routed to the same expert, and job_rows called ggml's vec_dot_<type>_q8_1 once per
+row: each call decoded the same share of the weight block again (grid lookups and sign expansion, most of an i-quant dot's work) before
+its 8 dp4a. qdot_split.cuh splits the IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS dots into wdec (the decoding) and wdot (the
+dp4a and the scaling for one row) with the same integer and float steps in the same order, so every row's value is the same bits; job_rows
+(the gate|up kernels) and the down kernels' unit dots decode once and dot each row. CUDA only (HIP keeps iqdot_hip.cuh's dots).
+
+Three RTX 3090s, UD-IQ3_XXS (IQ2_S / IQ3_XXS gate|up, IQ4_NL down), the engine alone: the same tokens in 6 of 6 requests as before,
+decode rounds 17.00 -> 16.21 ms (1K), 13.46 -> 13.16 (8K), 14.16 -> 13.71 (32K).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/moe.cuh        |  64 +++++++-
+ engine/src/split/src/qdot_split.cuh | 243 ++++++++++++++++++++++++++++
+ 2 files changed, 302 insertions(+), 5 deletions(-)
+ create mode 100644 engine/src/split/src/qdot_split.cuh
+
+diff --git a/engine/src/split/src/moe.cuh b/engine/src/split/src/moe.cuh
+index f8028bbfa..ceebc681f 100644
+--- a/engine/src/split/src/moe.cuh
++++ b/engine/src/split/src/moe.cuh
+@@ -201,7 +201,10 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
+     if (warp == 0) cache_plan(gu, nj, layer, ec, list);
+ }
+ 
+-// rows of one job: tmp[j] = W row . y[ys[j]] for j < n <= TT, G lanes per row
++#include "qdot_split.cuh"
++
++// rows of one job: tmp[j] = W row . y[ys[j]] for j < n <= TT, G lanes per row. The i-quant types decode a lane's weights once for all
++// the job's rows (qdot_split.cuh: the same bits as the dot per row, which decoded them per row)
+ template <GgmlType type, int G, int TT>
+ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, int n, const block_q8_1* y, const int* ys,
+                                          int y_stride, float* tmp) {
+@@ -210,7 +213,17 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
+     static_assert(G >= per_block && G % per_block == 0, "G must cover a block");
+     constexpr int bpi = G / per_block;
+     const int gl = threadIdx.x % G, bpr = ncols / qk;
+-    if (live)
++    if (!live) return;
++    if constexpr (has_wsplit<type>()) {
++#pragma unroll 2
++        for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
++            const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
++            const WSplit ws = wdec<type>(wr, kbx, kqs);
++#pragma unroll
++            for (int j = 0; j < TT; ++j)
++                if (j < n) tmp[j] += wdot<type>(ws, y + (size_t) ys[j] * y_stride + kby, kqs);
++        }
++    } else {
+ #pragma unroll 8
+         for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
+             const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
+@@ -218,6 +231,7 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
+             for (int j = 0; j < TT; ++j)
+                 if (j < n) tmp[j] += vdot<type>(wr, y + (size_t) ys[j] * y_stride + kby, kbx, kqs);
+         }
++    }
+ }
+ 
+ // TT: the most rows a job has in this launch (the window's T): the loop unrolls that far, not to MAXT
+@@ -251,6 +265,47 @@ __device__ __forceinline__ float unit_dot(const char* wrow, int u, const block_q
+     }
+     return s;
+ }
++// unit_dot for the i-quant types, a unit's weights decoded once (unit_dec) for every row of a job (unit_dotw: the same bits as unit_dot)
++template <GgmlType type, int U> constexpr bool unit_split() {
++    if constexpr (has_wsplit<type>()) return U % qtraits<type>::qk == 0;
++    else return false;
++}
++template <GgmlType type, int U> struct UnitW {
++    static constexpr int NB = U / qtraits<type>::qk > 0 ? U / qtraits<type>::qk : 1, NI = qtraits<type>::qi / vdr_of<type>();
++    WSplit ws[NB][NI];
++};
++template <GgmlType type, int U>
++__device__ __forceinline__ UnitW<type, U> unit_dec(const char* wrow, int u) {
++    constexpr int qk = qtraits<type>::qk, vdr = vdr_of<type>();
++    UnitW<type, U> w;
++#pragma unroll
++    for (int b = 0; b < UnitW<type, U>::NB; ++b)
++#pragma unroll
++        for (int i = 0; i < UnitW<type, U>::NI; ++i) w.ws[b][i] = wdec<type>(wrow, u * (U / qk) + b, vdr * i);
++    return w;
++}
++template <GgmlType type, int U>
++__device__ __forceinline__ float unit_dotw(const UnitW<type, U>& w, int u, const block_q8_1* y) {
++    constexpr int qk = qtraits<type>::qk, vdr = vdr_of<type>();
++    float s = 0.f;
++#pragma unroll
++    for (int b = 0; b < UnitW<type, U>::NB; ++b) {
++        const int kbx = u * (U / qk) + b;
++#pragma unroll
++        for (int i = 0; i < UnitW<type, U>::NI; ++i) s += wdot<type>(w.ws[b][i], y + kbx * (qk / QK8_1), vdr * i);
++    }
++    return s;
++}
++// part[j][tid] = the unit's dot with each of the job's n rows of hq
++template <GgmlType TA, int U, int NB, int NT>
++__device__ __forceinline__ void unit_rows(const char* wr, int u, block_q8_1 (*hq)[NB], int n, float (*part)[NT]) {
++    if constexpr (unit_split<TA, U>()) {
++        const UnitW<TA, U> w = unit_dec<TA, U>(wr, u);
++        for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dotw<TA, U>(w, u, hq[j]);
++    } else {
++        for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, U>(wr, u, hq[j]);
++    }
++}
+ 
+ #include "moe_w.cuh"
+ 
+@@ -332,7 +387,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
+     const bool live = r < rpb && row < w.nrows;
+     if (live) {
+         const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;
+-        for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
++        unit_rows<TA, DN_U, DN_MAXB, DN_THREADS>(wr, u, hq, n, part);
+     }
+     __syncthreads();
+     for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
+@@ -404,8 +459,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big(MoeW w, const BigJo
+             if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), __float2half(sm));
+         }
+         __syncthreads();
+-        if (live)
+-            for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
++        if (live) unit_rows<TA, DN_U, DN_MAXB, DN_THREADS>(wr, u, hq, n, part);
+         __syncthreads();
+         for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
+             const int j = e / rpb, rr = e % rpb, orow = blockIdx.x * rpb + rr;
+diff --git a/engine/src/split/src/qdot_split.cuh b/engine/src/split/src/qdot_split.cuh
+new file mode 100644
+index 000000000..13aac8be9
+--- /dev/null
++++ b/engine/src/split/src/qdot_split.cuh
+@@ -0,0 +1,243 @@
++// The decode MoE kernels' i-quant dots split in two (included by moe.cuh, CUDA only): ggml's vec_dot_<type>_q8_1 (qdot.cuh) decodes its share of a
++// weight block (grid lookups, sign expansion: most of its work) and then takes 8 dp4a with one activation row. A job holds up to T rows of the
++// same expert, and job_rows called the dot once per row, decoding the same weights T times. wdec_* does the decoding once; wdot_* the dp4a and
++// the scaling for one row, in the same order and with the same integer and float steps as the whole dot, so every row's value is the same bits.
++namespace {
++
++template <GgmlType T> constexpr bool has_wsplit() {
++#if FNX_HIP
++    return false;   // the HIP build's i-quant dots are iqdot_hip.cuh's
++#else
++    return T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ3_XXS || T == T_IQ3_S || T == T_IQ4_NL || T == T_IQ4_XS;
++#endif
++}
++
++// a thread's decoded share of a block: 8 ints of weights (IQ4_NL: 4) and what scales its sums
++struct WSplit {
++    int w[8];
++    int a, b;    // the type's integer scales (ls / ls0, ls1 / the multiplier)
++    float d;     // the block's scale
++};
++
++template <GgmlType T> __device__ __forceinline__ WSplit wdec(const void* __restrict__ vbq, int kbx, int iqs);
++template <GgmlType T> __device__ __forceinline__ float wdot(const WSplit& s, const block_q8_1* __restrict__ bq8_1, int iqs);
++
++// IQ2_XXS (vec_dot_iq2_xxs_q8_1)
++template <> __device__ __forceinline__ WSplit wdec<T_IQ2_XXS>(const void* __restrict__ vbq, int kbx, int iqs) {
++    const block_iq2_xxs* bq2 = (const block_iq2_xxs*) vbq + kbx;
++    const int q2 = get_int_b2(bq2->qs, iqs);
++    const uint8_t* aux8 = (const uint8_t*) &q2;
++    const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
++    WSplit s;
++#pragma unroll
++    for (int k0 = 0; k0 < 8; k0 += 2) {
++        const uint2 grid_pos = ((const uint2*) iq2xxs_grid)[aux8[k0 / 2]];
++        const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
++        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
++        s.w[k0] = __vsub4(grid_pos.x ^ signs0, signs0);
++        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
++        s.w[k0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
++    }
++    s.a = aux32 >> 27 | 1;
++    s.b = 0;
++    s.d = __half2float(bq2->d);
++    return s;
++}
++template <> __device__ __forceinline__ float wdot<T_IQ2_XXS>(const WSplit& s, const block_q8_1* __restrict__ bq8_1, int iqs) {
++    int sumi = 0;
++#pragma unroll
++    for (int k0 = 0; k0 < 8; k0 += 2) {
++        sumi = qd_dp4a(s.w[k0], get_int_b4(bq8_1[iqs / 2].qs, k0 + 0), sumi);
++        sumi = qd_dp4a(s.w[k0 + 1], get_int_b4(bq8_1[iqs / 2].qs, k0 + 1), sumi);
++    }
++    sumi = sumi * s.a / 8;
++    const float d = s.d * __low2float(bq8_1[iqs / 2].ds);
++    return d * sumi;
++}
++
++// IQ2_XS (vec_dot_iq2_xs_q8_1)
++template <> __device__ __forceinline__ WSplit wdec<T_IQ2_XS>(const void* __restrict__ vbq, int kbx, int iqs) {
++    const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
++    const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
++    const uint16_t* q2 = (const uint16_t*) &q2_packed;
++    WSplit s;
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        const uint2 grid_pos = ((const uint2*) iq2xs_grid)[q2[l0 / 2] & 0x1FF];
++        const uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
++        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
++        s.w[l0] = __vsub4(grid_pos.x ^ signs0, signs0);
++        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
++        s.w[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
++    }
++    s.a = bq2->scales[iqs / 2] & 0x0F;
++    s.b = bq2->scales[iqs / 2] >> 4;
++    s.d = __half2float(bq2->d);
++    return s;
++}
++// IQ2_XS and IQ2_S: two partial sums (rows l0 < 4 and the rest), scaled by ls0 and ls1
++__device__ __forceinline__ float wdot_2s(const WSplit& s, const block_q8_1* __restrict__ bq8_1, int iqs) {
++    int sumi0 = 0, sumi1 = 0;
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
++        const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
++        if (l0 < 4) {
++            sumi0 = qd_dp4a(s.w[l0], u0, sumi0);
++            sumi0 = qd_dp4a(s.w[l0 + 1], u1, sumi0);
++        } else {
++            sumi1 = qd_dp4a(s.w[l0], u0, sumi1);
++            sumi1 = qd_dp4a(s.w[l0 + 1], u1, sumi1);
++        }
++    }
++    const int sumi = (sumi0 * s.a + sumi1 * s.b + (sumi0 + sumi1) / 2) / 4;
++    const float d = s.d * __low2float(bq8_1[iqs / 2].ds);
++    return d * sumi;
++}
++template <> __device__ __forceinline__ float wdot<T_IQ2_XS>(const WSplit& s, const block_q8_1* __restrict__ bq8_1, int iqs) { return wdot_2s(s, bq8_1, iqs); }
++
++// IQ2_S (vec_dot_iq2_s_q8_1)
++template <> __device__ __forceinline__ WSplit wdec<T_IQ2_S>(const void* __restrict__ vbq, int kbx, int iqs) {
++    const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
++    const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
++    const uint8_t* qs = (const uint8_t*) &qs_packed;
++    const int qh = bq2->qh[iqs / 2];
++    const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
++    const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
++    WSplit s;
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        const int* grid_pos = (const int*) (iq2s_grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
++        const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
++        const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
++        s.w[l0] = __vsub4(grid_pos[0] ^ signs0, signs0);
++        s.w[l0 + 1] = __vsub4(grid_pos[1] ^ signs1, signs1);
++    }
++    s.a = bq2->scales[iqs / 2] & 0x0F;
++    s.b = bq2->scales[iqs / 2] >> 4;
++    s.d = __half2float(bq2->d);
++    return s;
++}
++template <> __device__ __forceinline__ float wdot<T_IQ2_S>(const WSplit& s, const block_q8_1* __restrict__ bq8_1, int iqs) { return wdot_2s(s, bq8_1, iqs); }
++
++// IQ3_XXS (vec_dot_iq3_xxs_q8_1)
++template <> __device__ __forceinline__ WSplit wdec<T_IQ3_XXS>(const void* __restrict__ vbq, int kbx, int iqs) {
++    const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
++    const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
++    const uint8_t* q3 = (const uint8_t*) &q3_packed;
++    const uint32_t aux32 = get_int_b2(bq3->qs, QK_K / 16 + iqs / 2);
++    WSplit s;
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
++        const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
++        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
++        s.w[l0] = __vsub4(grid_pos.x ^ signs0, signs0);
++        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
++        s.w[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
++    }
++    s.a = aux32 >> 28;
++    s.b = 0;
++    s.d = __half2float(bq3->d);
++    return s;
++}
++template <> __device__ __forceinline__ float wdot<T_IQ3_XXS>(const WSplit& s, const block_q8_1* __restrict__ bq8_1, int iqs) {
++    int sumi = 0;
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        sumi = qd_dp4a(s.w[l0], get_int_b4(bq8_1[iqs / 2].qs, l0 + 0), sumi);
++        sumi = qd_dp4a(s.w[l0 + 1], get_int_b4(bq8_1[iqs / 2].qs, l0 + 1), sumi);
++    }
++    sumi = (s.a * sumi + sumi / 2) / 2;
++    const float d = s.d * __low2float(bq8_1[iqs / 2].ds);
++    return d * sumi;
++}
++
++// IQ3_S (vec_dot_iq3_s_q8_1)
++template <> __device__ __forceinline__ WSplit wdec<T_IQ3_S>(const void* __restrict__ vbq, int kbx, int iqs) {
++    const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
++    const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
++    const uint8_t* qs = (const uint8_t*) &qs_packed;
++    const int qh = bq3->qh[iqs / 2];
++    const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
++    const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
++    WSplit s;
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        const int2 grid_pos = make_int2(iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)], iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
++        const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
++        const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
++        s.w[l0] = __vsub4(grid_pos.x ^ signs0, signs0);
++        s.w[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
++    }
++    s.a = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
++    s.b = 0;
++    s.d = __half2float(bq3->d);
++    return s;
++}
++template <> __device__ __forceinline__ float wdot<T_IQ3_S>(const WSplit& s, const block_q8_1* __restrict__ bq8_1, int iqs) {
++    int sumi = 0;
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        sumi = qd_dp4a(s.w[l0], get_int_b4(bq8_1[iqs / 2].qs, l0 + 0), sumi);
++        sumi = qd_dp4a(s.w[l0 + 1], get_int_b4(bq8_1[iqs / 2].qs, l0 + 1), sumi);
++    }
++    sumi *= s.a;
++    const float d = s.d * __low2float(bq8_1[iqs / 2].ds);
++    return d * sumi;
++}
++
++// IQ4_NL (vec_dot_iq4_nl_q8_1: VDR_Q4_0 = 2 ints of the block, each two of values)
++template <> __device__ __forceinline__ WSplit wdec<T_IQ4_NL>(const void* __restrict__ vbq, int kbx, int iqs) {
++    const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
++    WSplit s;
++#pragma unroll
++    for (int l = 0; l < VDR_Q4_0; ++l) {
++        const int2 v = get_int_from_table_16(get_int_b2(bq4->qs, iqs + l), kvalues_iq4nl);
++        s.w[2 * l] = v.x;
++        s.w[2 * l + 1] = v.y;
++    }
++    s.a = s.b = 0;
++    s.d = __half2float(bq4->d);
++    return s;
++}
++template <> __device__ __forceinline__ float wdot<T_IQ4_NL>(const WSplit& s, const block_q8_1* __restrict__ bq8_1, int iqs) {
++    const int* q8 = (const int*) bq8_1->qs + iqs;
++    int sumi = 0;
++#pragma unroll
++    for (int l = 0; l < VDR_Q4_0; ++l) {
++        sumi = qd_dp4a(s.w[2 * l], q8[l + 0], sumi);
++        sumi = qd_dp4a(s.w[2 * l + 1], q8[l + 4], sumi);
++    }
++    const float d = s.d * __low2float(bq8_1->ds);
++    return d * sumi;
++}
++
++// IQ4_XS (vec_dot_iq4_xs_q8_1)
++template <> __device__ __forceinline__ WSplit wdec<T_IQ4_XS>(const void* __restrict__ vbq, int kbx, int iqs) {
++    const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
++    WSplit s;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const int2 v = get_int_from_table_16(get_int_b4(bq4->qs, iqs + j), kvalues_iq4nl);
++        s.w[2 * j] = v.x;
++        s.w[2 * j + 1] = v.y;
++    }
++    s.a = (((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4)) - 32;
++    s.b = 0;
++    s.d = __half2float(bq4->d);
++    return s;
++}
++template <> __device__ __forceinline__ float wdot<T_IQ4_XS>(const WSplit& s, const block_q8_1* __restrict__ bq8_1, int iqs) {
++    int sumi = 0;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        sumi = qd_dp4a(s.w[2 * j], get_int_b4(bq8_1[iqs / 4].qs, j + 0), sumi);
++        sumi = qd_dp4a(s.w[2 * j + 1], get_int_b4(bq8_1[iqs / 4].qs, j + 4), sumi);
++    }
++    sumi *= s.a;
++    const float d = s.d * __low2float(bq8_1[iqs / 4].ds);
++    return d * sumi;
++}
++
++}  // namespace
+-- 
+2.53.0
+

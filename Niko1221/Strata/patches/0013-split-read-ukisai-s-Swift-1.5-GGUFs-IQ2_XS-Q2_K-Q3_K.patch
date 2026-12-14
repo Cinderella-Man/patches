@@ -1,7 +1,7 @@
 From 9ddb3e60e571bc6478f3112a62a8218eedd3875b Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 07:59:50 +0100
-Subject: [PATCH 13/15] split: read ukisai's Swift-1.5 GGUFs (IQ2_XS, Q2_K,
+Subject: [PATCH 13/19] split: read ukisai's Swift-1.5 GGUFs (IQ2_XS, Q2_K,
  Q3_K and Q4_1 routed experts, Q4_0 / Q4_1 / Q5_0 / Q5_1 PLE tables, K-quant
  and i-quant dense tensors)
 

@@ -1,7 +1,7 @@
 From b8f0d8b03b8a2d2d16412bc6352db23adb3183b2 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 13:26:24 +0100
-Subject: [PATCH 04/15] split(cuda): the HOSTRING start line says the peer push
+Subject: [PATCH 04/19] split(cuda): the HOSTRING start line says the peer push
  is on when it is
 
 With STRATA_SPLIT_CUDA_PEER and the push on, the engine printed "peer access is never enabled, no peer probe" right

@@ -11,6 +11,9 @@ computes a share of every layer, so all of them work on every token), faster and
 - **bartowski's quants run on it too** (0015): llama.cpp's quantizer gives some layers' up experts another type than their
   gate (Q4_K_M: Q6_K up beside Q4_K gate) and keeps the model's MTP layer in the file; the engine refused both. Now such a
   layer runs its gate and up as two launches into the same buffer, Q6_K experts are read, and the MTP layer is skipped.
+- **Faster on three power-capped RTX 3090s** (0016-0018, on by default, the same tokens): the decode MoE kernels decode each i-quant
+  weight block once for all of a job's rows (decode rounds 2-5 % shorter), the pushed window sums carry half the bytes, and timestamps
+  on the prompt sums' stream make 8K-32K prompts 3-4 % faster. 0018 also adds `FNX_PF_TRACE`, a per-pass trace of the prompt sums.
 - **Models bigger than your RAM's share for experts run at all** (0014, opt-in): Swift-1.5 Q4_K_M (75 GiB of experts)
   went from 2 to 244 / 1,362 / 2,361 prompt tokens/s at 1K / 8K / 32K on three RTX 3090s and 121 GiB of RAM.
 - **A model too big for your RAM no longer freezes the machine** (0011, 0012): the engine keeps a page-locked copy of
@@ -54,6 +57,10 @@ nearly so.
 | `0013-split-read-ukisai-s-Swift-1.5-GGUFs-...` | ukisai's Swift-1.5 quants load: IQ2_XS, Q2_K, Q3_K and Q4_1 experts (decode dots and prompt tiles), K-quant / i-quant dense tensors, Q4_0 / Q4_1 / Q5_0 / Q5_1 per-layer tables | new |
 | `0014-split-FNX_EXPERT_HOST_TRIM-1-gives-back-...` | `FNX_EXPERT_HOST_TRIM=1`: the pools' hottest experts are pinned on the cards, and once the engine is up their RAM copies are given back and the per-layer table is locked in that RAM (CMA pages counted as room for that late lock); for models whose experts and table do not both fit in lockable RAM | new, opt-in |
 | `0015-split-read-bartowski-s-quants-...` | bartowski's GGUFs load: gate and up experts of two types in one layer (two launches, one buffer; every other layer runs as before), Q6_K experts (decode dot and prompt tile), an MTP layer kept in the file (`block_count` = 48 + 1) left unread | new |
+| `0016-split-the-decode-MoE-kernels-decode-an-i-quant-...` | IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_NL / IQ4_XS experts: a decode job's rows share one decoding of each weight block (ggml's dots split in two, the same bits) | new |
+| `0017-split-the-pushed-window-sum-with-plain-fp16-pairs-...` | with the CUDA peer push, a decode window's sum sends 4-byte fp16 pairs and one flag per block instead of tagged 8-byte words: half the bytes, the same sums (`FNX_RING_FLAG=0` for the old words) | new |
+| `0018-split-timestamps-on-the-prompt-sums-stream-...` | `FNX_PF_RING_MARK` (default 2): timing events on the prompt sums' stream around each sum, +3-4 % on 8K-32K prompts with NCCL, the same tokens; `FNX_PF_TRACE=1/2`: the sums' and the stream's times per pass | new |
+| `0019-split-FNX_FF_SPLIT-...` | `FNX_FF_SPLIT=a,b,c`: the cards' FF slices in 32-value blocks (a tool; the even split stayed fastest on three RTX 3090s) | new, opt-in |
 
 ## Measured
 

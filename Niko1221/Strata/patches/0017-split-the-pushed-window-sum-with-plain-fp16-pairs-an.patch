@@ -1,0 +1,190 @@
+From 8abb5f16ab769c1e9ba98ce34f6cba4ef62b25e7 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:03:48 +0100
+Subject: [PATCH 17/19] split: the pushed window sum with plain fp16 pairs and
+ a flag per block (FNX_RING_FLAG, on by default)
+
+With the CUDA peer push a decode window's sum (k_ring_a2a_push) stores each fp16 pair as a tagged 8-byte word, half of it the tag that
+marks it valid: a 7-row window is 72 KB to each peer, which a card behind the chipset (PCIe 4.0 x4) moves in and out at ~6.5 GB/s.
+k_ring_a2a_flag (night.cu, a translation unit of its own so the night's kernels rebuild in seconds) gives every card's block b the same
+chunk of the window's pairs: it stores its addends as 4-byte fp16 pairs into slot [this card] of each peer's mailbox, fences at system
+scope, then stores the call's tag into flag [this card][b] there; it waits for the peers' flags of its chunk and adds the NCARD values in
+card order in fp32 as before (its own addend rounded to fp16 first): the same bits, half the bytes. FNX_RING_FLAG=0 keeps the tagged words.
+
+Three RTX 3090s (one on PCIe 4.0 x4), UD-IQ3_XXS: the same tokens; under nsys the sum kernel 37-40 -> 20-26 us, without the profiler decode
+rounds 0.6-0.9 % shorter.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/CMakeLists.txt  |   6 +-
+ engine/src/split/src/kernels.cu  |   6 ++
+ engine/src/split/src/kernels.hpp |   2 +
+ engine/src/split/src/night.cu    | 102 +++++++++++++++++++++++++++++++
+ 4 files changed, 114 insertions(+), 2 deletions(-)
+ create mode 100644 engine/src/split/src/night.cu
+
+diff --git a/engine/src/split/CMakeLists.txt b/engine/src/split/CMakeLists.txt
+index aca5feaea..8ad6b1fef 100644
+--- a/engine/src/split/CMakeLists.txt
++++ b/engine/src/split/CMakeLists.txt
+@@ -80,7 +80,8 @@ endif()
+ set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
+ set(_sp_engine
+     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu
+-    ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
++    ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp
++    ${_sp}/src/night.cu)
+ if(_fnx_hip)
+   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
+ endif()
+@@ -92,7 +93,8 @@ endif()
+ set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp
+                             ${_sp}/tools/sfnx.cpp PROPERTIES LANGUAGE ${_fnx_lang})
+ if(_fnx_hip)
+-  set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/selftest.cu PROPERTIES LANGUAGE HIP)
++  set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/selftest.cu
++                              ${_sp}/src/night.cu PROPERTIES LANGUAGE HIP)
+ endif()
+ # kernels.cu is compiled in nine parts (FNX_KPART), each with its share of the launchers, so the build runs in parallel
+ set(_sp_kparts "")
+diff --git a/engine/src/split/src/kernels.cu b/engine/src/split/src/kernels.cu
+index ba9d5b746..7d06fbc18 100644
+--- a/engine/src/split/src/kernels.cu
++++ b/engine/src/split/src/kernels.cu
+@@ -1614,6 +1614,12 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
+     }
+ #endif
+     if (r.peer && T <= MAXT) {
++        // FNX_RING_FLAG (default 1): the pairs as plain fp16 words with a flag per block (night.cu): half the bytes, the same sums; 0: tagged words
++        static const bool flag = env_int("FNX_RING_FLAG", 1) != 0;
++        if (flag) {
++            ring_sum_flag(r, x, T, tag, call, grid, st, m);
++            return;
++        }
+         k_ring_a2a_push<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+         ck_launch("ring_sum (one hop, peer push)");
+         return;
+diff --git a/engine/src/split/src/kernels.hpp b/engine/src/split/src/kernels.hpp
+index 7ab42bf31..3eb52e3ee 100644
+--- a/engine/src/split/src/kernels.hpp
++++ b/engine/src/split/src/kernels.hpp
+@@ -364,6 +364,8 @@ inline void ring_call_check(int call, const char* who) {
+ }
+ // with m.part set, this card's addend is the experts' weighted sum (written into x with the result)
+ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m = {});
++// the one-hop pushed window sum with plain fp16 pairs and a flag per block of `grid` (night.cu; FNX_RING_FLAG=1)
++void ring_sum_flag(const Ring& r, float* x, int T, const unsigned* tag, int call, int grid, void* st, const RingMoe& m);
+ 
+ // R += bo * 2 sigmoid(inj / HC) per stream: a pending write applied on its own (before the PLE block)
+ void hc_write(float* R, const float* bo, const float* inj, int T, void* st);
+diff --git a/engine/src/split/src/night.cu b/engine/src/split/src/night.cu
+new file mode 100644
+index 000000000..56d32bcbf
+--- /dev/null
++++ b/engine/src/split/src/night.cu
+@@ -0,0 +1,102 @@
++// Kernels of the 2026-12-14 optimization work for three RTX 3090s, in a translation unit of their own: kernels.cu is compiled in nine parts that all
++// include it, and its MoE part takes ~25 minutes, so a change here rebuilds in seconds.
++#include "kernels.hpp"
++#include "env.hpp"
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <stdexcept>
++#include <string>
++
++namespace fnx {
++namespace {
++
++void ck_launch(const char* what) {
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
++}
++__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
++
++// ---------------------------------------------------------------- the window sum's addend (kernels.cu's ring_x / ring_x2, the same arithmetic)
++constexpr int NP = N / 2;   // pairs per row
++__device__ __forceinline__ float2 add2(float2 a, float2 b) { return make_float2(a.x + b.x, a.y + b.y); }
++__device__ __forceinline__ float ring_x(const float* x, const RingMoe& m, int T, int t, int i) {
++    if (!m.part) return x[(size_t) t * N + i];
++    float s = 0.f;
++#pragma unroll
++    for (int k = 0; k < TOPK; ++k) s = fmaf(m.topw[t * TOPK + k], m.part[((size_t) t * TOPK + k) * N + i], s);
++    return fmaf(sigm(m.logits[(size_t) t * (NEXP + 1) + NEXP]), m.part[((size_t) T * TOPK + t) * N + i], s);
++}
++__device__ __forceinline__ float2 ring_x2(const float* x, const RingMoe& m, int T, int t, int p) {
++    return make_float2(ring_x(x, m, T, t, 2 * p), ring_x(x, m, T, t, 2 * p + 1));
++}
++
++// The one-hop pushed sum with plain fp16 pairs and a flag per block (FNX_RING_FLAG=1, CUDA peer push): k_ring_a2a_push sends each pair as a tagged
++// 8-byte word, half of it tag; a 7-row window is then 72 KB to each peer, and on a card behind the chipset (PCIe 4.0 x4, ~6.5 GB/s each way) moving
++// 144 KB in and out takes most of a sum's ~39 us. Here block b of every card takes the same chunk of the window's pairs: it stores its addends as
++// 4-byte fp16 pairs into slot [this card] of every other card's mailbox (and its own), fences (system scope), then stores the call's tag into
++// flag [this card][b] of every other card; it waits for flag [src][b] of every other card in its own memory, and adds the NCARD fp16 values in card
++// order in fp32 as k_ring_a2a_push does (its own addend rounded to fp16 first): the same bits, half the bytes. Mailbox: pk's first half holds
++// [2 sets][NCARD sources][MAXT * NP] 4-byte pairs, then the flags [2 sets][NCARD sources][RF_MAXB].
++constexpr int RF_MAXB = 64;
++__global__ void k_ring_a2a_flag(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
++    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
++    const int g = r.card, total = T * NP;
++    const int per = (total + gridDim.x - 1) / gridDim.x, e0 = blockIdx.x * per, e1 = min(total, e0 + per);
++    const size_t slot = (size_t) MAXT * NP, set_sz = (size_t) NCARD * slot;   // in pairs (4-byte words)
++    const size_t off = (size_t) (tag & 1) * set_sz, foff = 2 * set_sz + (size_t) (tag & 1) * NCARD * RF_MAXB;
++    unsigned* mine = (unsigned*) r.pk;
++    const bool dead = *(volatile const unsigned*) r.err & 1u;   // a peer never came before: no waits (every thread the same answer)
++    for (int e = e0 + threadIdx.x; e < e1; e += blockDim.x) {
++        const int t = e / NP, p = e % NP;
++        const float2 v = ring_x2(x, m, T, t, p);
++        if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);   // out of range (or NaN)
++        const __half2 h = __floats2half2_rn(v.x, v.y);
++        const unsigned u = *reinterpret_cast<const unsigned*>(&h);
++#pragma unroll
++        for (int d = 0; d < NCARD; ++d)
++            if (d != g) ((unsigned*) r.peer_pk[d])[off + (size_t) g * slot + e] = u;
++        mine[off + (size_t) g * slot + e] = u;
++    }
++    __threadfence_system();   // every thread's stores are visible to the peers before the block's flags (the CUDA guide's fence-then-signal)
++    __syncthreads();
++    if (threadIdx.x < NCARD && threadIdx.x != g)
++        *(volatile unsigned*) ((unsigned*) r.peer_pk[threadIdx.x] + foff + (size_t) g * RF_MAXB + blockIdx.x) = tag;
++    if (threadIdx.x < NCARD && threadIdx.x != g && !dead) {   // wait for card threadIdx.x's chunk
++        const volatile unsigned* f = mine + foff + (size_t) threadIdx.x * RF_MAXB + blockIdx.x;
++        const long long t0 = clock64();
++        while (*f != tag)
++            if (clock64() - t0 > 4000000000LL) {
++                atomicOr(r.err, 1u);
++                break;
++            }
++        __threadfence_system();
++    }
++    __syncthreads();
++    for (int e = e0 + threadIdx.x; e < e1; e += blockDim.x) {
++        float2 sum = make_float2(0.f, 0.f);
++#pragma unroll
++        for (int src = 0; src < NCARD; ++src) {
++            const unsigned u = *(const volatile unsigned*) (mine + off + (size_t) src * slot + e);
++            const float2 w = __half22float2(*reinterpret_cast<const __half2*>(&u));
++            sum = src == 0 ? w : add2(sum, w);
++        }
++        x[2 * e] = sum.x;
++        x[2 * e + 1] = sum.y;
++    }
++}
++
++
++}  // namespace
++
++void ring_sum_flag(const Ring& r, float* x, int T, const unsigned* tag, int call, int grid, void* st, const RingMoe& m) {
++    static_assert((size_t) 2 * NCARD * MAXT * NP + 2 * NCARD * RF_MAXB <= (size_t) 2 * 2 * NCARD * MAXT * NP,
++                  "pk (sized for tagged 8-byte words) holds the 4-byte pairs and the flags");
++    if (!r.peer || !r.pk || T > MAXT) throw std::runtime_error("ring_sum_flag: the peer push's mailboxes, windows of at most MAXT rows");
++    if (grid > RF_MAXB) throw std::runtime_error("ring_sum_flag: more blocks than the flag push has flags");
++    k_ring_a2a_flag<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
++    ck_launch("ring_sum (one hop, peer push, flags)");
++}
++
++}  // namespace fnx
+-- 
+2.53.0
+

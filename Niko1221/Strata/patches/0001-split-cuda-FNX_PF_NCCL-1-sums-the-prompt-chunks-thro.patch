@@ -1,7 +1,7 @@
 From 66d27e32189964b1a5ca135e8e134bbc0ea565f7 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 02:52:10 +0100
-Subject: [PATCH 01/15] split(cuda): FNX_PF_NCCL=1 sums the prompt chunks
+Subject: [PATCH 01/19] split(cuda): FNX_PF_NCCL=1 sums the prompt chunks
  through NCCL (opt-in, off by default)
 
 The all-cards split engine sums its prompt chunks through RCCL on AMD (FNX_PF_RCCL); on NVIDIA it had only the

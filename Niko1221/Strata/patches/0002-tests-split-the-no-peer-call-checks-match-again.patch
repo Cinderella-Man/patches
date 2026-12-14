@@ -1,7 +1,7 @@
 From 292e22fea6e271a18adb4cba8ffd2acd2d31e760 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 10:00:56 +0100
-Subject: [PATCH 02/15] tests(split): the no-peer-call checks match again
+Subject: [PATCH 02/19] tests(split): the no-peer-call checks match again
 
 The CUDA and HIP peer-call patterns in NoPeerAccess began and ended with a backspace byte (0x08) where \b was
 meant (since #7134), so test_no_cuda_peer_call_in_the_engine_sources and

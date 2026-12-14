@@ -1,0 +1,140 @@
+From 664205363fb29f9ccbd6e4baddfefb3df92b54d7 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:04:13 +0100
+Subject: [PATCH 18/19] split: timestamps on the prompt sums' stream
+ (FNX_PF_RING_MARK, on by default) and a trace of the prompt sums
+ (FNX_PF_TRACE)
+
+FNX_PF_TRACE=1 records, for every chunk sum of a prompt pass, an event when its half is done on the compute stream and when the sum starts
+and ends on the sums' stream, and prints per card at the pass's end the sums' time, the sums' stream idle between sums, sums queued behind
+the last one and the pass's span (=2 also every sum's times for the second pass). On three RTX 3090s with the NCCL fork it showed a 32K
+prompt's sums running nearly back to back (~8 ms each in place, 4.85 ms alone), the compute at about the same pace, and the attention
+layers' halves adding ~20-30 ms gaps.
+
+With the trace on, prompts read 3-4 % faster with the same tokens. Recording a timing event on the sums' stream after its wait for the
+half, before the sum, is what does it (a timing-free event does nothing, so it is the timestamp the stream writes); with events at the
+half's end and the sum's end as well it is a little more. FNX_PF_RING_MARK=2 (the default) records those three from a pool of 32 a card,
+1 only the first, 0 none. UD-IQ3_XXS, 8K / 32K prompts: 3,588-3,615 / 3,635 tokens/s with 0, 3,694 / 3,737 with 1, 3,730 / 3,745 with 2.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/prefill.cu | 82 +++++++++++++++++++++++++++++++++
+ 1 file changed, 82 insertions(+)
+
+diff --git a/engine/src/split/src/prefill.cu b/engine/src/split/src/prefill.cu
+index c98521819..2b75385b9 100644
+--- a/engine/src/split/src/prefill.cu
++++ b/engine/src/split/src/prefill.cu
+@@ -346,6 +346,10 @@ struct Engine::Pf {
+     const void* rc_api = nullptr;
+     void* rc_comm = nullptr;
+     std::vector<std::function<void()>> post;
++    // FNX_PF_TRACE=1: per sum of the pass, events on the compute stream when the half is done (g), on the sum's stream when it starts
++    // (s) and ends (e); summed up per card at the pass's end (with FNX_PF_TRACE=2 also every sum's times)
++    struct TraceSum { cudaEvent_t g, s, e; };
++    std::vector<TraceSum> trace;
+     int dev = 0;
+     unsigned seq = 0;
+ #if FNX_HIP
+@@ -1506,13 +1510,50 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+     // made here: the next chunk's experts reuse their buffers), while the pass's next chunk computes; `done` marks it
+     // finished, and the chunk's next half waits for that alone. A layer runs every chunk's attention half, then every
+     // chunk's FFN half, so there is a next chunk to compute meanwhile
++    static const bool pf_trace = env_flag("FNX_PF_TRACE");
+     auto ring_async = [&](int c, CardBuf& b, Pf& p, float* x, const RingMoe* m, int j, cudaEvent_t done, int rows, bool own = false) {
+         if (m) k_pfr_addend<<<grid_for((size_t) rows * N), 256, 0, b.st>>>(x, m->part, m->topw, m->logits, rows);
+         ckc(cudaEventRecord(p.ev_go[j], b.st), "ring go");
+         ckc(cudaStreamWaitEvent(p.ring_st, p.ev_go[j], 0), "ring go");
++        Pf::TraceSum* ts = nullptr;
++        // FNX_PF_RING_MARK (default 2): timing events recorded on the sum's stream after its wait for the half, before the sum (and with 2 also at
++        // the half's end on the compute stream and at the sum's end), from a pool of 32 a card. Found by FNX_PF_TRACE, whose events made prompts
++        // faster: on three RTX 3090s with the NCCL fork 8K / 32K prompts read 3,730 / 3,745 tokens/s with 2, 3,694 / 3,737 with 1 and 3,588-3,615
++        // / 3,635 with 0, the same tokens; a timing-free event (3) does nothing, so it is the timestamp the stream writes. 0 turns it off
++        static const int ring_mark = (int) env_int("FNX_PF_RING_MARK", 2);
++        if (ring_mark && !pf_trace) {
++            static cudaEvent_t mpool[NCARD][3][32];
++            static int mnext[NCARD] = {};
++            static bool made[NCARD] = {};
++            if (!made[c]) {
++                for (auto& row : mpool[c])
++                    for (cudaEvent_t& e : row) ckc(ring_mark == 3 ? cudaEventCreateWithFlags(&e, cudaEventDisableTiming) : cudaEventCreate(&e), "mark event");
++                made[c] = true;
++            }
++            const int k = mnext[c]++ & 31;
++            if (ring_mark == 2) ckc(cudaEventRecord(mpool[c][0][k], b.st), "mark");
++            ckc(cudaEventRecord(mpool[c][1][k], p.ring_st), "mark");
++            if (ring_mark == 2) {
++                const cudaEvent_t e = mpool[c][2][k];
++                if (p.rccl) p.post.push_back([&p, e] { ckc(cudaEventRecord(e, p.ring_st), "mark"); });
++                else ckc(cudaEventRecord(e, p.ring_st), "mark");
++            }
++        }
++        if (pf_trace) {
++            p.trace.push_back({});
++            ts = &p.trace.back();
++            for (cudaEvent_t* e : {&ts->g, &ts->s, &ts->e}) ckc(cudaEventCreate(e), "trace event");
++            ckc(cudaEventRecord(ts->g, b.st), "trace");
++            ckc(cudaEventRecord(ts->s, p.ring_st), "trace");
++        }
+         pf_ring(p, c, x, rows, nullptr, b.ring.err, p.ring_st, own);
+         if (p.rccl) p.post.push_back([&p, done] { ckc(cudaEventRecord(done, p.ring_st), "ring done"); });   // after the sum's conversion, once the group is closed
+         else ckc(cudaEventRecord(done, p.ring_st), "ring done");
++        if (ts) {
++            const cudaEvent_t e = ts->e;
++            if (p.rccl) p.post.push_back([&p, e] { ckc(cudaEventRecord(e, p.ring_st), "trace"); });
++            else ckc(cudaEventRecord(e, p.ring_st), "trace");
++        }
+     };
+     // with the overlap an attention chunk's merge (then wo and its sum) waits until the next chunk's hc read is issued,
+     // its exchange crossing the links meanwhile; the layer's last chunk finishes after the layer's chunks
+@@ -1818,6 +1859,47 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+         }
+     }
+ #endif
++    static const bool trace_on = env_flag("FNX_PF_TRACE");
++    if (trace_on) {   // per card: the sums' time on their stream, the stream idle between sums, sums queued behind the last, the pass's span
++        for (int c = 0; c < NCARD; ++c) {
++            Pf& p = *pf_[c];
++            if (p.trace.empty()) continue;
++            ckc(cudaSetDevice(cb_[c]->dev), "set");
++            ckc(cudaDeviceSynchronize(), "trace sync");
++            double busy = 0, idle = 0, queued = 0, mx = 0;
++            float ms = 0;
++            for (size_t i = 0; i < p.trace.size(); ++i) {
++                const Pf::TraceSum& t = p.trace[i];
++                ckc(cudaEventElapsedTime(&ms, t.s, t.e), "trace");
++                busy += ms, mx = std::max<double>(mx, ms);
++                if (i) {
++                    ckc(cudaEventElapsedTime(&ms, p.trace[i - 1].e, t.s), "trace");
++                    idle += std::max(0.f, ms);
++                }
++                ckc(cudaEventElapsedTime(&ms, t.g, t.s), "trace");
++                queued += std::max(0.f, ms);
++            }
++            ckc(cudaEventElapsedTime(&ms, p.trace.front().g, p.trace.back().e), "trace");
++            std::fprintf(stderr, "prefill trace card %d: %zu sums, %.1f ms on the sum stream (%.2f ms a sum, at most %.2f), %.1f ms idle between sums, "
++                         "%.1f ms queued behind a sum, span %.1f ms\n", c, p.trace.size(), busy, busy / p.trace.size(), mx, idle, queued, ms);
++            // FNX_PF_TRACE=2: every sum's three times (ms from the card's first event of the pass: events of two cards cannot be compared), one
++            // line per sum, for the second pass of the process
++            static const long long trace_lvl = env_int("FNX_PF_TRACE", 0);
++            static int pass_no = 0;
++            if (trace_lvl >= 2 && pass_no == 1)
++                for (size_t i = 0; i < p.trace.size(); ++i) {
++                    float g = 0, s0 = 0, e0 = 0;
++                    cudaEventElapsedTime(&g, p.trace.front().g, p.trace[i].g);
++                    cudaEventElapsedTime(&s0, p.trace.front().g, p.trace[i].s);
++                    cudaEventElapsedTime(&e0, p.trace.front().g, p.trace[i].e);
++                    std::fprintf(stderr, "pftrace %d %zu %.3f %.3f %.3f\n", c, i, g, s0, e0);
++                }
++            if (c == NCARD - 1) ++pass_no;
++            for (Pf::TraceSum& t : p.trace)
++                for (cudaEvent_t e : {t.g, t.s, t.e}) cudaEventDestroy(e);
++            p.trace.clear();
++        }
++    }
+     static const bool timing = env_flag("FNX_PF_TIMING");
+     if (timing) {
+         std::fprintf(stderr, "prefill pass at %d: %d chunks, %d rows in %.1f ms (embed + upload %.1f ms, enqueued in %.1f ms, draft layer %.1f ms)",
+-- 
+2.53.0
+

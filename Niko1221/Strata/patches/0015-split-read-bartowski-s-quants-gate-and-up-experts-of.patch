@@ -1,7 +1,7 @@
 From d00c7f35734c9f90c61b870d1d277e541e1b1fda Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 22:52:14 +0100
-Subject: [PATCH 15/15] split: read bartowski's quants (gate and up experts of
+Subject: [PATCH 15/19] split: read bartowski's quants (gate and up experts of
  two types, Q6_K experts, an in-file MTP layer)
 
 bartowski's GGUFs of Qwen3.8-Flash-Next fine-tunes (bartowski/Agnes-AI_Agnes-3.0-Qwen-GGUF: IQ2_M, Q2_K, IQ3_XXS, Q3_K_M, IQ4_XS,

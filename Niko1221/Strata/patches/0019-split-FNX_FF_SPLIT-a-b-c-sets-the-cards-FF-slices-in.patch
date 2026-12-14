@@ -1,0 +1,57 @@
+From 0876a5f9e6d4df0666e54a9d8a7a506eaad224ed Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:04:13 +0100
+Subject: [PATCH 19/19] split: FNX_FF_SPLIT=a,b,c sets the cards' FF slices in
+ 32-value blocks
+
+The routed and shared experts' FF width (640 on Flash Next) is dealt in whole 32-value blocks, the first cards one more when they do not
+divide evenly (three cards: 7, 7, 6). FNX_FF_SPLIT gives each card's block count in CUDA device order instead (each 1 or more, up to 256
+values: the kernels' buffers take that), for a card that also drafts or sits behind the chipset. On three RTX 3090s 7,7,6 stayed the
+fastest (6,7,7, 7,8,5, 8,7,5 and 6,8,6 were all slower), so it is a tool, off by default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/model.cpp | 22 ++++++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index e4394982d..0609eb7f9 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -1466,13 +1466,31 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+         ffparts[c][0] = ff_lo(NCARD, c);
+         ffparts[c][1] = ff_hi(NCARD, c);
+     }
++    // FNX_FF_SPLIT=a,b,c: the cards' FF slices in 32-value blocks, card order (CUDA devices), instead of the even split (three cards: 7,7,6). The
++    // routed and shared experts' work of a card follows its slice: a card that also drafts (card 0) or sits behind the chipset (a narrower link)
++    // can take less. A slice may be up to 256 wide: the kernels' buffers take that (moe.cuh's DN_MAXB 8 blocks, SH_MAXF 256)
++    constexpr int ff_max = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
++    if (const char* fs = std::getenv("FNX_FF_SPLIT"); fs && *fs) {
++        int at = 0, c = 0;
++        for (const char* q = fs; c < NCARD; ++c) {
++            char* end = nullptr;
++            const long nb = std::strtol(q, &end, 10);
++            if (end == q || nb < 1) throw std::runtime_error(std::string("FNX_FF_SPLIT: ") + fs + ": " + std::to_string(NCARD) + " block counts, each 1 or more");
++            ffparts[c][0] = at;
++            ffparts[c][1] = at += (int) nb * 32;
++            q = *end == ',' ? end + 1 : end;
++        }
++        std::fprintf(stderr, "fnx: FF slices (FNX_FF_SPLIT=%s):", fs);
++        for (c = 0; c < NCARD; ++c) std::fprintf(stderr, " card %d [%d, %d)", c, ffparts[c][0], ffparts[c][1]);
++        std::fprintf(stderr, "\n");
++    }
+     for (int v = 0; v < NVH; ++v) vparts[(size_t) vhead_card(NCARD, v)].push_back(v);
+     for (int c = 0; c < NCARD; ++c) {
+         const std::string slice = "card " + std::to_string(c) + "'s FF slice [" + std::to_string(ffparts[c][0]) + ", " +
+                                   std::to_string(ffparts[c][1]) + ")";
+         if (ffparts[c][0] % 32 || ffparts[c][1] % 32) throw std::runtime_error("fnx: " + slice + " is not whole 32-value blocks");
+-        if (ffparts[c][1] - ffparts[c][0] > FF_CARD_MAX)
+-            throw std::runtime_error("fnx: " + slice + " is wider than FF_CARD_MAX (" + std::to_string(FF_CARD_MAX) + ")");
++        if (ffparts[c][1] - ffparts[c][0] > ff_max)
++            throw std::runtime_error("fnx: " + slice + " is wider than " + std::to_string(ff_max));
+         if (ffparts[c][0] != (c ? ffparts[c - 1][1] : 0)) throw std::runtime_error("fnx: " + slice + " does not start where the last ended");
+     }
+     if (ffparts[NCARD - 1][1] != FF) throw std::runtime_error("fnx: the cards' FF slices do not cover the FF width");
+-- 
+2.53.0
+
