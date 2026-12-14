@@ -1,7 +1,7 @@
 From a7b56a3a6e1278ccc2a8ee2c37fbf255baf73cce Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 23:17:31 +0100
-Subject: [PATCH 08/14] split: read Unsloth's UD-IQ4_XS, UD-Q3_K_XL,
+Subject: [PATCH 08/15] split: read Unsloth's UD-IQ4_XS, UD-Q3_K_XL,
  UD-Q2_K_XL, UD-IQ2_XS and UD-Q2_0 (Q5_0 and IQ2_XXS routed experts)
 
 The all-cards split engine refused every Unsloth UD quant of Qwen3.8-Flash-Next below UD-Q4_K_XL but UD-IQ3_XXS: their routed

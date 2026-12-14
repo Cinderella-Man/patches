@@ -8,6 +8,9 @@ computes a share of every layer, so all of them work on every token), faster and
   and 0009 keeps UD-Q2_0's 2-bit experts at 2.5 bits instead of 4.5 (about 8 GB less VRAM).
 - **ukisai's Swift-1.5 fine-tune runs on it too** (0013): its quants carry Q2_K, Q3_K, IQ2_XS and Q4_1 experts, K-quant
   and i-quant dense tensors and Q4_0 / Q4_1 / Q5_0 / Q5_1 per-layer tables, which the engine did not read.
+- **bartowski's quants run on it too** (0015): llama.cpp's quantizer gives some layers' up experts another type than their
+  gate (Q4_K_M: Q6_K up beside Q4_K gate) and keeps the model's MTP layer in the file; the engine refused both. Now such a
+  layer runs its gate and up as two launches into the same buffer, Q6_K experts are read, and the MTP layer is skipped.
 - **Models bigger than your RAM's share for experts run at all** (0014, opt-in): Swift-1.5 Q4_K_M (75 GiB of experts)
   went from 2 to 244 / 1,362 / 2,361 prompt tokens/s at 1K / 8K / 32K on three RTX 3090s and 121 GiB of RAM.
 - **A model too big for your RAM no longer freezes the machine** (0011, 0012): the engine keeps a page-locked copy of
@@ -50,6 +53,7 @@ nearly so.
 | `0012-split-lock-the-PLE-and-token-tables-after-...` | the per-layer and token tables are locked after the experts' page-locked copy is made, in the RAM it leaves (CMA pages left out) | new |
 | `0013-split-read-ukisai-s-Swift-1.5-GGUFs-...` | ukisai's Swift-1.5 quants load: IQ2_XS, Q2_K, Q3_K and Q4_1 experts (decode dots and prompt tiles), K-quant / i-quant dense tensors, Q4_0 / Q4_1 / Q5_0 / Q5_1 per-layer tables | new |
 | `0014-split-FNX_EXPERT_HOST_TRIM-1-gives-back-...` | `FNX_EXPERT_HOST_TRIM=1`: the pools' hottest experts are pinned on the cards, and once the engine is up their RAM copies are given back and the per-layer table is locked in that RAM (CMA pages counted as room for that late lock); for models whose experts and table do not both fit in lockable RAM | new, opt-in |
+| `0015-split-read-bartowski-s-quants-...` | bartowski's GGUFs load: gate and up experts of two types in one layer (two launches, one buffer; every other layer runs as before), Q6_K experts (decode dot and prompt tile), an MTP layer kept in the file (`block_count` = 48 + 1) left unread | new |
 
 ## Measured
 
@@ -83,6 +87,16 @@ API (1K / 8K / 32K-token prompts) from 1,808 / 3,340 / 3,578 prompt and ~190-225
 138 / 1,118 / 1,735 and ~95 for Q5_K_M, whose experts are 85.5 GiB. Q5_K_L (the same experts and a 50.7 GiB Q8_0 table)
 runs too (124 / 1,021 / 1,728, ~95 decode) but peaks at 116 GiB of memory there; Q6_K (101.4 GiB of experts) cannot be
 page-locked at all.
+
+bartowski's quants of Agnes 3.0 Qwen (a Flash Next fine-tune), the same setup with 0015, through the server's API (the model's
+template adds a ~240-token system prompt, so the requests are 1.3K / 8.4K / 33K tokens; decode at 8K / 32K):
+
+| Agnes 3.0 quant (file size, layers with gate and up of two types) | Prompt at 1K / 8K / 32K | Generation at 8K / 32K |
+|---|---|---|
+| IQ2_M (86.0 GB, 13) | 1,931 / 3,229 / 3,516 | 210 / 175 |
+| IQ3_XXS (93.2 GB, 16) | 546 / 2,576 / 3,238 | 196 / 183 |
+| Q3_K_M (97.6 GB, 16) | 342 / 2,477 / 2,997 | 204 / 153 |
+| Q4_K_M (127.1 GB, 15), `FNX_EXPERT_HOST_TRIM=1 FNX_EXPERT_RAM_GIB=6` | 146 / 1,241 / 1,794 | 99 / 90 |
 
 UD-Q3_K_XL and UD-IQ4_XS do not fit the three cards beside a 256K K/V pool: the engine keeps 4.5 and 8.6 GiB of their
 experts in RAM, which costs short prompts (the experts are copied in every prompt pass). Generation speed moves with how

@@ -1,7 +1,7 @@
 From ee1cc4541d8da1d96af0879ddf59f3e8f4cff4d1 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 09:57:10 +0100
-Subject: [PATCH 03/14] split(cuda): -DSTRATA_SPLIT_CUDA_PEER=ON builds the
+Subject: [PATCH 03/15] split(cuda): -DSTRATA_SPLIT_CUDA_PEER=ON builds the
  probed peer push for the decode exchange on NVIDIA (opt-in, off by default)
 
 On AMD the split engine stores the decode window sums and the attention merge straight into the other cards'

@@ -1,7 +1,7 @@
 From 5809fdfa67ef7e14c1e52709bedd9c1fc2a232a6 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 10:35:53 +0100
-Subject: [PATCH 14/14] split: FNX_EXPERT_HOST_TRIM=1 gives back the host
+Subject: [PATCH 14/15] split: FNX_EXPERT_HOST_TRIM=1 gives back the host
  copies of the experts that never leave the cards
 
 With its expert cache (the default arena, also FNX_EXPERT_RAM_GIB=0) the split engine keeps a page-locked copy of every routed

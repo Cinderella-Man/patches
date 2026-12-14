@@ -1,7 +1,7 @@
 From 123e34937571fa4bb7b7a601c8dd9eb167091fba Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 01:11:12 +0100
-Subject: [PATCH 10/14] split: up to 16 expert sizes in the expert cache
+Subject: [PATCH 10/15] split: up to 16 expert sizes in the expert cache
  (Unsloth's UD quants mix more than four)
 
 The expert cache groups the layers by their experts' (gate|up, down) bytes, one pool each, and allowed four. Unsloth's UD-Q2_K_XL,

@@ -1,0 +1,483 @@
+From d00c7f35734c9f90c61b870d1d277e541e1b1fda Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:52:14 +0100
+Subject: [PATCH 15/15] split: read bartowski's quants (gate and up experts of
+ two types, Q6_K experts, an in-file MTP layer)
+
+bartowski's GGUFs of Qwen3.8-Flash-Next fine-tunes (bartowski/Agnes-AI_Agnes-3.0-Qwen-GGUF: IQ2_M, Q2_K, IQ3_XXS, Q3_K_M, IQ4_XS,
+Q4_K_M) have the architecture the split engine reads, but llama.cpp's quantizer laid them out in three ways it refused:
+
+- some layers' ffn_up_exps have another type than their ffn_gate_exps (llama.cpp gives the first layers' up more bits: IQ2_M's
+  layers 0-11 IQ2_S gate beside IQ4_XS up, Q4_K_M's Q4_K gate beside Q6_K or Q8_0 up), and expert_rows2 stacked gate and up only of one
+  type. Each expert's gate|up matrix is now the gate rows in their type, then the up rows in theirs (DW::up_type, up_row_bytes); the
+  expert cache, the host copies, the trim and the peer copies see one blob of gate + up bytes as before. The MoE kernels take two more
+  MoeW fields: off (the rows start off bytes into each expert's matrix) and ostride (output floats a job row, which was nrows), so
+  moe_mm, moe_gate_up (the shared expert rides in the gate half's launch), moe_mm_big and moe_gate_up_mma run such a layer as two
+  launches, the gate rows into [0, ff) and the up rows into [ff, 2 ff) of each job's [gate | up] row, where the swiglu and down
+  kernels read them as before. A layer of one type runs exactly as before (ostride = nrows, off = 0).
+- Q6_K routed experts (Q4_K_M's and IQ4_XS's up of some layers): ggml's vec_dot_q6_K_q8_1 (already in qdot.cuh for the dense path) in
+  moe_mm, moe_gate_up and moe_mm_big, and a prompt tile in moe_mma_iq.cuh (ggml's dequantize_q6_K, d * scale first, rounded once to
+  f16) for moe_mma; check_supported and the shared expert's fused launch take it. Down experts of 256-value blocks stay refused at run
+  time as before (their units are 32 columns).
+- block_count 49 with nextn_predict_layers 1: llama.cpp keeps the model's MTP layer (blk.48) in the file. The geometry check takes
+  block_count = 48 + nextn_predict_layers (0 or 1); blk.48 is not read (the split engine drafts Flash Next with DFlash2).
+
+CardW and LayerW grew by the two DW fields (values, not addresses: the holder's image carries them as they are).
+tools/moe_tile_test runs the Q6_K tile; terminal/tests/split/tile_check.py compares it with gguf-py.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/engine.cu          |  2 +-
+ engine/src/split/src/kernels.cu         | 49 ++++++++++++++++++-------
+ engine/src/split/src/model.cpp          | 32 ++++++++++------
+ engine/src/split/src/model.hpp          |  5 +++
+ engine/src/split/src/moe.cuh            | 10 ++---
+ engine/src/split/src/moe_mma.cu         | 20 +++++++---
+ engine/src/split/src/moe_mma.cuh        |  2 +-
+ engine/src/split/src/moe_mma_iq.cuh     | 48 +++++++++++++++++++++++-
+ engine/src/split/src/moe_q4k.cuh        |  4 +-
+ engine/src/split/src/moe_w.cuh          | 12 +++++-
+ engine/src/split/tools/moe_tile_test.cu |  1 +
+ 11 files changed, 143 insertions(+), 42 deletions(-)
+
+diff --git a/engine/src/split/src/engine.cu b/engine/src/split/src/engine.cu
+index 65495ff8f..b16f71a03 100644
+--- a/engine/src/split/src/engine.cu
++++ b/engine/src/split/src/engine.cu
+@@ -1020,7 +1020,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
+     // (every expert type moe_gate_up handles; FNX_SH_FUSE=0 puts the non-Q4_K types back on the second stream)
+     static const bool sh_all = env_int("FNX_SH_FUSE", 1) != 0;
+-    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S || L.gu_e.type == T_IQ2_XXS || L.gu_e.type == T_Q5_0 || L.gu_e.type == T_IQ2_XS || L.gu_e.type == T_Q2_K || L.gu_e.type == T_Q3_K || L.gu_e.type == T_Q4_1))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
++    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S || L.gu_e.type == T_IQ2_XXS || L.gu_e.type == T_Q5_0 || L.gu_e.type == T_IQ2_XS || L.gu_e.type == T_Q2_K || L.gu_e.type == T_Q3_K || L.gu_e.type == T_Q4_1 || L.gu_e.type == T_Q6_K))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+     if (!sh_in) {
+         ck(cudaEventRecord(b.fork, b.st), "fork");
+         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
+diff --git a/engine/src/split/src/kernels.cu b/engine/src/split/src/kernels.cu
+index 314f65006..ba9d5b746 100644
+--- a/engine/src/split/src/kernels.cu
++++ b/engine/src/split/src/kernels.cu
+@@ -2171,12 +2171,9 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
+ #endif
+ #if FNX_KPART == 2
+ namespace {
+-void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* in, void* out,
+-            void* st, int tt = 0) {
+-    const int T = tt ? tt : njobs_max / TOPK;   // the most rows a job has
+-    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+-    cudaStream_t s = (cudaStream_t) st;
+-    switch (A.type) {
++void moe_mm_w(bool down, uint32_t type, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const void* in, void* out,
++              cudaStream_t s, int T) {
++    switch (type) {
+         case T_Q4_K:
+             if (down) moe_launch<T_Q4_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
+             else gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
+@@ -2197,10 +2194,22 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
+         case T_IQ3_S: moe_launch<T_IQ3_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_IQ3_XXS: moe_launch<T_IQ3_XXS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_IQ2_S: moe_launch<T_IQ2_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+-        default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
++        case T_Q6_K: moe_launch<T_Q6_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
++        default: throw std::runtime_error("moe: expert type " + std::to_string(type) + " not handled");
+     }
+     ck_launch(down ? "moe_down" : "moe_gate_up");
+ }
++void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* in, void* out,
++            void* st, int tt = 0) {
++    const int T = tt ? tt : njobs_max / TOPK;   // the most rows a job has
++    cudaStream_t s = (cudaStream_t) st;
++    if (!down && A.up_type) {   // gate and up of two types: the gate rows into [0, ff) of each job row, the up rows into [ff, 2 ff)
++        moe_mm_w(false, A.type, moe_w_half(A, sa, 0), jobs, njobs, njobs_max, in, out, s, T);
++        moe_mm_w(false, A.up_type, moe_w_half(A, sa, 1), jobs, njobs, njobs_max, in, (float*) out + A.n_out / 2, s, T);
++        return;
++    }
++    moe_mm_w(down, A.type, moe_w(A, sa), jobs, njobs, njobs_max, in, out, s, T);
++}
+ 
+ __global__ void k_swiglu_stacked(const float* gu, block_q8_1* hq, int ffs, int8_t* tq, float* td) {
+     const int t = blockIdx.y, b = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+@@ -2230,7 +2239,8 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int
+     ShexpDown sd;
+     for (int k = 0; k < Q8S_SEGS; ++k) sd.w.q[k] = sh_down->q, sd.w.d[k] = sh_down->d, sd.w.out[k] = sh_out, sd.w.end[k] = N, sd.w.stride[k] = N;
+     sd.rows = N, sd.ffs = sh_ffs, sd.gu = sh_gu;
+-    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
++    // gate and up of two types: the shared expert rides in the gate half's launch, the up half runs on its own after it
++    const MoeW w = A.up_type ? moe_w_half(A, sa, 0) : moe_w(A, sa);
+     const int T = njobs_max / TOPK;
+     cudaStream_t s = (cudaStream_t) st;
+     const block_q8_1* y = (const block_q8_1*) xq;
+@@ -2252,16 +2262,16 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int
+         case T_IQ3_S: gu_sd_launch<T_IQ3_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_IQ3_XXS: gu_sd_launch<T_IQ3_XXS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_IQ2_S: gu_sd_launch<T_IQ2_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
++        case T_Q6_K: gu_sd_launch<T_Q6_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         default: throw std::runtime_error("moe_gate_up: the shared expert rides in the launch of expert type " + std::to_string(A.type) + " only for the types moe_mm handles");
+     }
+     ck_launch("moe_gate_up (with the shared expert)");
++    if (A.up_type) moe_mm_w(false, A.up_type, moe_w_half(A, sa, 1), jobs, njobs, njobs_max, xq, gu + A.n_out / 2, s, T);
+ }
+ namespace {
+-void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* in, void* out,
+-                void* st) {
+-    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+-    cudaStream_t s = (cudaStream_t) st;
+-    switch (A.type) {
++void moe_mm_big_w(bool down, uint32_t type, const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const void* in, void* out,
++                  cudaStream_t s) {
++    switch (type) {
+         case T_Q4_K:
+             if (down) moe_launch_big<T_Q4_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s);
+             else {
+@@ -2286,10 +2296,21 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
+         case T_IQ3_S: moe_launch_big<T_IQ3_S>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_IQ3_XXS: moe_launch_big<T_IQ3_XXS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_IQ2_S: moe_launch_big<T_IQ2_S>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+-        default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
++        case T_Q6_K: moe_launch_big<T_Q6_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
++        default: throw std::runtime_error("moe: expert type " + std::to_string(type) + " not handled");
+     }
+     ck_launch(down ? "moe_down (big jobs)" : "moe_gate_up (big jobs)");
+ }
++void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* in, void* out,
++                void* st) {
++    cudaStream_t s = (cudaStream_t) st;
++    if (!down && A.up_type) {   // gate and up of two types: two launches, as moe_mm
++        moe_mm_big_w(false, A.type, moe_w_half(A, sa, 0), jobs, njobs, njobs_cap, in, out, s);
++        moe_mm_big_w(false, A.up_type, moe_w_half(A, sa, 1), jobs, njobs, njobs_cap, in, (float*) out + A.n_out / 2, s);
++        return;
++    }
++    moe_mm_big_w(down, A.type, moe_w(A, sa), jobs, njobs, njobs_cap, in, out, s);
++}
+ }  // namespace
+ 
+ void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st) {
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index ca7a82983..e4394982d 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -647,9 +647,11 @@ struct Up {
+         w.p = put<uint8_t>(h.data(), h.size());
+         return w;
+     }
+-    // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major
++    // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major. The two may have different types (bartowski's quants
++    // give some layers' up more bits than their gate): each expert's matrix is then the gate rows in t1's type, the up rows in
++    // t2's (DW::up_type), and the kernels run the halves as two launches
+     DW expert_rows2(const Tensor& t1, const Tensor& t2, int r0, int r1, size_t& stride, const char** host_of = nullptr) {
+-        if (t1.type != t2.type || t1.ne[0] != t2.ne[0] || t1.ne[2] != t2.ne[2]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
++        if (t1.ne[0] != t2.ne[0] || t1.ne[1] != t2.ne[1] || t1.ne[2] != t2.ne[2]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
+         row_range(t1, r0, r1);
+         row_range(t2, r0, r1);
+         DW w;
+@@ -657,14 +659,18 @@ struct Up {
+         w.n_in = (int) t1.ne[0];
+         w.n_out = 2 * (r1 - r0);
+         w.row_bytes = t1.row_bytes();
+-        stride = (size_t) w.n_out * w.row_bytes;
+-        const size_t half = (size_t) (r1 - r0) * w.row_bytes, src_mat = (size_t) t1.ne[1] * w.row_bytes;
++        const size_t rb2 = t2.row_bytes();
++        if (t2.type != t1.type) w.up_type = t2.type, w.up_row_bytes = rb2;
++        const size_t half = (size_t) (r1 - r0) * w.row_bytes, half2 = (size_t) (r1 - r0) * rb2;
++        const size_t src_mat = (size_t) t1.ne[1] * w.row_bytes, src_mat2 = (size_t) t2.ne[1] * rb2;
++        stride = half + half2;
++        if (w.up_type && half % 16) throw std::runtime_error(t1.name + ": the up half would start off a 16-byte boundary");
+         std::vector<uint8_t> tmp;
+         const size_t bytes = (size_t) t1.ne[2] * stride;
+         uint8_t* h = expert_buf(bytes, host_of, tmp);
+         for (int64_t e = 0; e < t1.ne[2]; ++e) {
+             std::memcpy(&h[e * stride], t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+-            std::memcpy(&h[e * stride + half], t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
++            std::memcpy(&h[e * stride + half], t2.data + e * src_mat2 + (size_t) r0 * rb2, half2);
+         }
+         place(w, h, bytes, stride, host_of);
+         return w;
+@@ -1330,7 +1336,7 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
+ // server then starts the normal layer split. Q2_0 is not listed: the Gguf has already repacked it to Q4_0.
+ static void check_supported(const Gguf& g) {
+     const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q5_0, T_Q8_0, T_Q4_0, T_Q4_1, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S, T_IQ2_XXS,
+-                           T_IQ2_XS, T_Q2_K, T_Q3_K, T_Q2_0H};
++                           T_IQ2_XS, T_Q2_K, T_Q3_K, T_Q2_0H, T_Q6_K};
+     for (const auto& kv : g.tensors()) {
+         const std::string& n = kv.first;
+         if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;
+@@ -1366,7 +1372,10 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
+ #else
+     const std::string p = "qwen4exp.";
+-    if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
++    // llama.cpp's layout may keep the model's next-token (MTP) layer in the file, counted in block_count (bartowski's Agnes-3.0 quants:
++    // 49 = 48 + nextn_predict_layers 1): the engine reads the 48 trunk layers and leaves blk.48 unread (its drafter is DFlash2)
++    const int64_t nextn = g.has(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
++    if (nextn < 0 || nextn > 1 || g.i(p + "block_count") != NL + nextn || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
+         g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH || g.i(p + "attention.head_count") != NQH ||
+         g.i(p + "attention.head_count_kv") != NKVH || g.i(p + "hyper_connection.count") != HC ||
+         g.i(p + "hyper_connection.low_rank") != LR || g.i(p + "expert_feed_forward_length") != FF ||
+@@ -1779,9 +1788,9 @@ void card_fields(CardW& c, F f) {
+         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
+ }
+ #if !FNX_27B   // the 27B has no holder (plain loads only)
+-// 1368 (was 896, then 1280): the ExpertCache inside grew with EC_POOLS 16 and npin, and host_blocks came; place_experts and the
+-// trim's loader make them, the holder's image does not carry them
+-static_assert(sizeof(CardW) == 1368, "CardW changed: put what load_card stores in card_fields, then update this size");
++// 1416 (was 896, then 1280, 1368): the ExpertCache inside grew with EC_POOLS 16 and npin, and host_blocks came; place_experts and the
++// trim's loader make them, the holder's image does not carry them; then DW's up_type and up_row_bytes (values, in the image as they are)
++static_assert(sizeof(CardW) == 1416, "CardW changed: put what load_card stores in card_fields, then update this size");
+ #endif
+ // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
+ template <typename F>
+@@ -1802,7 +1811,8 @@ void card_ptrs(CardW& c, F f) {
+     for (const char*& p : c.ec_host_dn) f(p);
+ }
+ #if !FNX_27B
+-static_assert(sizeof(LayerW) == 952, "LayerW changed: put its new addresses in card_ptrs, then update this size");
++// 1160 (was 952): DW's up_type and up_row_bytes, values, not addresses
++static_assert(sizeof(LayerW) == 1160, "LayerW changed: put its new addresses in card_ptrs, then update this size");
+ #endif
+ }  // namespace
+ 
+diff --git a/engine/src/split/src/model.hpp b/engine/src/split/src/model.hpp
+index 75277c50d..0fc1e0afc 100644
+--- a/engine/src/split/src/model.hpp
++++ b/engine/src/split/src/model.hpp
+@@ -85,6 +85,11 @@ struct DW {
+     // routed experts with some kept in RAM: a device table of where each expert's matrix is now, a VRAM slot of the
+     // card's ExpertCache or its copy in mapped page-locked host memory; null: expert e at p + e * stride
+     const char* const* ep = nullptr;
++    // a routed gate|up whose up half has another type than its gate half (bartowski's quants give some layers' ffn_up_exps more
++    // bits than their ffn_gate_exps, Q4_K_M's up Q6_K beside gate Q4_K): the up half's type and row bytes, each expert's matrix
++    // the gate rows (type, row_bytes) then the up rows; 0: one type (the kernels run the two halves as two launches)
++    uint32_t up_type = 0;
++    size_t up_row_bytes = 0;
+ };
+ 
+ // The routed experts when VRAM holds only some (FNX_EXPERT_RAM_GIB): every expert has a copy in mapped page-locked
+diff --git a/engine/src/split/src/moe.cuh b/engine/src/split/src/moe.cuh
+index c625349c5..f8028bbfa 100644
+--- a/engine/src/split/src/moe.cuh
++++ b/engine/src/split/src/moe.cuh
+@@ -268,7 +268,7 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu(MoeW w, const Job* __re
+     const int r = live ? row : 0;
+     float tmp[TT] = {};
+     job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+-    job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
++    job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.ostride);
+ }
+ 
+ // down: one block per (job, rows_per_block rows). The block first makes its tokens' h = silu(gate) * up (gu rows
+@@ -340,7 +340,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
+         if (orow >= w.nrows) continue;
+         float s = 0.f;
+         for (int k = 0; k < nb; ++k) s += part[j][rr * nb + k];
+-        out[(size_t) jb.out[j] * w.nrows + orow] = s;
++        out[(size_t) jb.out[j] * w.ostride + orow] = s;
+     }
+ }
+ 
+@@ -372,7 +372,7 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu_big(MoeW w, const BigJo
+         const int nb = min(MAXT, jb.n - b0);
+         float tmp[MAXT] = {};
+         job_rows<TA, G, MAXT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, nb, y, jb.y + b0, w.ncols / 32, tmp);
+-        job_store<G>(tmp, nb, live, row, jb.out + b0, out, w.nrows);
++        job_store<G>(tmp, nb, live, row, jb.out + b0, out, w.ostride);
+     }
+ }
+ 
+@@ -412,7 +412,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big(MoeW w, const BigJo
+             if (orow >= w.nrows) continue;
+             float s = 0.f;
+             for (int k = 0; k < nb; ++k) s += part[j][rr * nb + k];
+-            out[(size_t) jb.out[b0 + j] * w.nrows + orow] = s;
++            out[(size_t) jb.out[b0 + j] * w.ostride + orow] = s;
+         }
+         __syncthreads();
+     }
+@@ -485,7 +485,7 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __
+     const int r = live ? row : 0;
+     float tmp[TT] = {};
+     job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+-    job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
++    job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.ostride);
+ }
+ 
+ template <GgmlType TA>
+diff --git a/engine/src/split/src/moe_mma.cu b/engine/src/split/src/moe_mma.cu
+index 8c8fa9a0f..30c563352 100644
+--- a/engine/src/split/src/moe_mma.cu
++++ b/engine/src/split/src/moe_mma.cu
+@@ -33,11 +33,9 @@ void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_c
+     k_moe_mma<TYPE, MM_BM><<<dim3((w.nrows + MM_BM - 1) / MM_BM, njobs_cap), MM_THREADS, sm, s>>>(w, jobs, njobs, x, w.ncols, out);
+ }
+ 
+-void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, void* st) {
+-    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
++void moe_mma_w(uint32_t type, const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, cudaStream_t s) {
+     if (w.ncols % 32) throw std::runtime_error("moe_mma: columns not in units of 32");
+-    cudaStream_t s = (cudaStream_t) st;
+-    switch (A.type) {
++    switch (type) {
+         case T_Q4_K: mma_launch<T_Q4_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         case T_Q5_K: mma_launch<T_Q5_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         case T_Q5_1: mma_launch<T_Q5_1>(w, jobs, njobs, njobs_cap, x, out, s); break;
+@@ -55,13 +53,23 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
+         case T_Q2_K: mma_launch<T_Q2_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         case T_Q3_K: mma_launch<T_Q3_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         case T_Q4_1: mma_launch<T_Q4_1>(w, jobs, njobs, njobs_cap, x, out, s); break;
+-        default: throw std::runtime_error("moe_mma: expert type " + std::to_string(A.type) + " not handled");
++        case T_Q6_K: mma_launch<T_Q6_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
++        default: throw std::runtime_error("moe_mma: expert type " + std::to_string(type) + " not handled");
+     }
+     ck_launch("moe_mma");
+ }
++void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, void* st) {
++    moe_mma_w(A.type, moe_w(A, sa), jobs, njobs, njobs_cap, x, out, (cudaStream_t) st);
++}
+ }  // namespace
+ void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st) {
+-    moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(xh), gu, st);
++    const __half* x = reinterpret_cast<const __half*>(xh);
++    if (A.up_type) {   // gate and up of two types: the gate rows into [0, ff) of each job row, the up rows into [ff, 2 ff)
++        moe_mma_w(A.type, moe_w_half(A, sa, 0), jobs, njobs, njobs_cap, x, gu, (cudaStream_t) st);
++        moe_mma_w(A.up_type, moe_w_half(A, sa, 1), jobs, njobs, njobs_cap, x, gu + A.n_out / 2, (cudaStream_t) st);
++        return;
++    }
++    moe_mma(A, sa, jobs, njobs, njobs_cap, x, gu, st);
+ }
+ void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st) {
+     k_swiglu_h16<<<(unsigned) std::min<size_t>(4096, ((size_t) P * ffs + 255) / 256), 256, 0, (cudaStream_t) st>>>(gu, ffs, P, reinterpret_cast<__half*>(h16));
+diff --git a/engine/src/split/src/moe_mma.cuh b/engine/src/split/src/moe_mma.cuh
+index 37212a598..72df7bb80 100644
+--- a/engine/src/split/src/moe_mma.cuh
++++ b/engine/src/split/src/moe_mma.cuh
+@@ -493,7 +493,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
+ #pragma unroll
+             for (int g = 1; g < WT; ++g) v += so[g * LO * SLD + j * SLD + r];
+         }
+-        out[(size_t) jb.out[j] * w.nrows + row] = v;
++        out[(size_t) jb.out[j] * w.ostride + row] = v;
+     }
+ }
+ 
+diff --git a/engine/src/split/src/moe_mma_iq.cuh b/engine/src/split/src/moe_mma_iq.cuh
+index 9bf2220fc..875149554 100644
+--- a/engine/src/split/src/moe_mma_iq.cuh
++++ b/engine/src/split/src/moe_mma_iq.cuh
+@@ -1,6 +1,6 @@
+ // The prompt path's weight tiles (moe_mma.cuh) for the 4-bit codebook and i-quant routed experts of the IQ3_S set: Q4_0 (what the Q2_0
+ // experts are repacked to at load, tensor_convert.hpp), IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, Q5_0 and IQ2_XXS (Unsloth's UD sets), and IQ2_XS, Q2_K, Q3_K
+-// and Q4_1 (ukisai's Swift-1.5 sets). Each value is ggml's own dequantization
++// and Q4_1 (ukisai's Swift-1.5 sets), and Q6_K (the up experts of some layers of bartowski's quants). Each value is ggml's own dequantization
+ // (ggml-cuda/dequantize.cuh dequantize_*: the f32 product d * scale * grid * sign) rounded once to f16, so the f16 operands are the ones
+ // llama.cpp's cuBLAS path would have made. A thread takes one 32-value sub-block of a row per k-step (MM_TPR = 2 of them side by side
+ // in the step's 64 columns) like the Q5_1 and Q8_0 tiles; the 256-value types find theirs at (k0 % 256) / 32 + u in the block.
+@@ -501,3 +501,49 @@ template <> struct MmTile<T_Q4_1> {
+         mq_put32(sw + r * MM_LD + u * 32, f);
+     }
+ };
++
++// Q6_K (the routed up experts of some layers of bartowski's Q4_K_M and IQ4_XS files): 210 bytes = ql[128], qh[64], scales[16] (int8), d.
++// Value 128 n + 32 j + l (n 0-1, j 0-3, l 0-31): low 4 bits the low (j < 2) or high (j >= 2) nibble of ql[64 n + 32 (j % 2) + l], high
++// 2 bits bits 2 j of qh[32 n + l], minus 32, times d * scales[8 n + 2 j + l / 16] (ggml dequantize_q6_K: d * sc first, then the value)
++template <> struct MmTile<T_Q6_K> {
++    uint32_t q[8], h[8], sc, dq;
++    int ib;
++    bool live, item;
++    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
++        item = u * 32 < kc;
++        live = item && row < nrows;
++        ib = (k0 % 256) / 32 + u;
++        if (live) {
++            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 210;
++            const int n = ib / 4, j = ib % 4;
++#pragma unroll
++            for (int w = 0; w < 8; ++w) {
++                q[w] = mq_ld32(b + 64 * n + 32 * (j % 2) + 4 * w);
++                h[w] = mq_ld32(b + 128 + 32 * n + 4 * w);
++            }
++            sc = mq_ld16(b + 192 + 8 * n + 2 * j);
++            dq = mq_ld16(b + 208);
++        }
++    }
++    __device__ __forceinline__ void put(int, int, __half* sw) const {
++        if (!item) return;
++        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
++        if (!live) {
++            mq_zero32(sw + r * MM_LD + u * 32);
++            return;
++        }
++        const int j = ib % 4;
++        const float d = mq_half(dq);
++        const float dl0 = __fmul_rn(d, (float) (int8_t) (sc & 0xFF)), dl1 = __fmul_rn(d, (float) (int8_t) (sc >> 8));
++        float f[32];
++#pragma unroll
++        for (int l = 0; l < 32; ++l) {
++            const uint32_t byte = (q[l / 4] >> (8 * (l % 4))) & 0xFF;
++            const int lo = (int) (j < 2 ? byte & 0xF : byte >> 4);
++            const int hi = (int) ((h[l / 4] >> (8 * (l % 4) + 2 * j)) & 3);
++            f[l] = __fmul_rn(l < 16 ? dl0 : dl1, (float) ((lo | (hi << 4)) - 32));
++        }
++        mq_put32(sw + r * MM_LD + u * 32, f);
++    }
++};
+diff --git a/engine/src/split/src/moe_q4k.cuh b/engine/src/split/src/moe_q4k.cuh
+index fa4343524..6b14deab9 100644
+--- a/engine/src/split/src/moe_q4k.cuh
++++ b/engine/src/split/src/moe_q4k.cuh
+@@ -105,7 +105,7 @@ __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_q4k(MoeW w, const Job* _
+     const bool live = row < w.nrows;
+     float tmp[TT] = {};
+     if (live) q4k_row<TT>(moe_expert(w, jb.w) + (size_t) row * w.row_a, lane8, jb.n, y, jb.y, N / 32, tmp);
+-    job_store<Q4K_LPR, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
++    job_store<Q4K_LPR, TT>(tmp, jb.n, live, row, jb.out, out, w.ostride);
+ }
+ 
+ // k_moe_gu_q4k for BigJobs: the job's pairs MAXT at a time through the row (re-reads of the row hit the caches)
+@@ -122,7 +122,7 @@ __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_q4k_big(MoeW w, const Bi
+         const int nb = min(MAXT, jb.n - b0);
+         float tmp[MAXT] = {};
+         if (live) q4k_row<MAXT>(moe_expert(w, jb.w) + (size_t) row * w.row_a, lane8, nb, y, jb.y + b0, N / 32, tmp);
+-        job_store<Q4K_LPR>(tmp, nb, live, row, jb.out + b0, out, w.nrows);
++        job_store<Q4K_LPR>(tmp, nb, live, row, jb.out + b0, out, w.ostride);
+     }
+ }
+ 
+diff --git a/engine/src/split/src/moe_w.cuh b/engine/src/split/src/moe_w.cuh
+index 419a7f6a9..40aa2c58f 100644
+--- a/engine/src/split/src/moe_w.cuh
++++ b/engine/src/split/src/moe_w.cuh
+@@ -5,8 +5,18 @@ struct MoeW {
+     size_t row_a;        // row bytes
+     int nrows, ncols;
+     const char* const* ep;   // or each expert's matrix (VRAM or mapped host memory): DW::ep
++    size_t off;          // this launch's rows start off bytes into each expert's matrix (the up half of a gate|up of two types)
++    int ostride;         // output floats a job row: nrows, or 2 nrows for one half of a gate|up of two types
+ };
+-__device__ __forceinline__ const char* moe_expert(const MoeW& w, int e) { return w.ep ? w.ep[e] : w.wa + (size_t) e * w.sa; }
++__device__ __forceinline__ const char* moe_expert(const MoeW& w, int e) { return (w.ep ? w.ep[e] : w.wa + (size_t) e * w.sa) + w.off; }
++// the whole matrix of every expert
++inline MoeW moe_w(const DW& A, size_t sa) { return MoeW{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep, 0, A.n_out}; }
++// half h (0: gate, 1: up) of a gate|up whose halves have two types (DW::up_type): its rows, at their offset in the expert, written
++// to columns [0, ff) or (the caller adds ff to the output) [ff, 2 ff) of the job rows' [gate | up]
++inline MoeW moe_w_half(const DW& A, size_t sa, int h) {
++    const int ff = A.n_out / 2;
++    return MoeW{(const char*) A.p, sa, h ? A.up_row_bytes : A.row_bytes, ff, A.n_in, A.ep, h ? (size_t) ff * A.row_bytes : 0, A.n_out};
++}
+ 
+ // a BigJob in shared memory (thread 0 can't copy 520 bytes alone without stalling the block)
+ __device__ __forceinline__ void load_bigjob(BigJob& jb, const BigJob* src) {
+diff --git a/engine/src/split/tools/moe_tile_test.cu b/engine/src/split/tools/moe_tile_test.cu
+index 643b310d3..7f13bd90f 100644
+--- a/engine/src/split/tools/moe_tile_test.cu
++++ b/engine/src/split/tools/moe_tile_test.cu
+@@ -112,6 +112,7 @@ int main(int argc, char** argv) {
+                     case T_Q2_K: run<T_Q2_K>(d_we, row_a, nrows, ncols, d_out); break;
+                     case T_Q3_K: run<T_Q3_K>(d_we, row_a, nrows, ncols, d_out); break;
+                     case T_Q4_1: run<T_Q4_1>(d_we, row_a, nrows, ncols, d_out); break;
++                    case T_Q6_K: run<T_Q6_K>(d_we, row_a, nrows, ncols, d_out); break;
+                     case T_Q5_0: run<T_Q5_0>(d_we, row_a, nrows, ncols, d_out); break;
+                     case T_Q2_0H: run<T_Q2_0H>(d_we, row_a, nrows, ncols, d_out); break;
+                     case T_Q4_K: run<T_Q4_K>(d_we, row_a, nrows, ncols, d_out); break;
+-- 
+2.53.0
+
