@@ -1,0 +1,154 @@
+From d80536d7f0277f379f307ba979c0a2fc06c332a8 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 06:57:55 +0100
+Subject: [PATCH] split: the decode attention merge with plain fp32 values and
+ a flag per block (FNX_ATT_FLAG, on by default)
+
+k_att_merge_a2a pushes each attention partial value to its head's owner as a tagged 8-byte word (the fp32 value and the call's tag) and
+the owner spins on every word: per row and attention layer each card sends 2 x 8 heads x 258 words x 8 bytes = 33 KB. A profile of the
+verify window by its rows (nsys over fnx_run bench_step, three RTX 3090s, one behind the chipset on PCIe 4.0 x4) put the merge among the
+costs that grow with the window's rows, most on the x4 card, whose lateness the other cards then wait out in the next window sum.
+
+night.cu's k_att_merge_flag sends the same values as plain fp32 into the owner's mailbox, fences (system scope) and stores one flag per
+(row, head) block; the owner waits for the flags and merges the partials in card order with att_merge's arithmetic: the same bits, half
+the bytes (the ring's buffer, sized for the tagged words, holds the floats in its first half and the flags after them). GSQ-RCO IQ3_S
+decode +0.8 / +1.5 / +1.1 % (1K / 8K / 32K) against FNX_ATT_FLAG=0 in the same session, UD-IQ3_XXS +0.5-1.1 %, the same tokens.
+FNX_ATT_FLAG=0 keeps the tagged words.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/kernels.cu  |  8 +++-
+ engine/src/split/src/kernels.hpp |  2 +
+ engine/src/split/src/night.cu    | 70 ++++++++++++++++++++++++++++++++
+ 3 files changed, 78 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/split/src/kernels.cu b/engine/src/split/src/kernels.cu
+index 7d06fbc18..0712a79cc 100644
+--- a/engine/src/split/src/kernels.cu
++++ b/engine/src/split/src/kernels.cu
+@@ -1408,7 +1408,9 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
+     cudaStream_t s = (cudaStream_t) st;
+     k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
+     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
+-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
++    static const bool att_flag = env_int("FNX_ATT_FLAG", 1) != 0;   // night.cu's merge: plain fp32 and a flag per block (0: tagged words)
++    if (ar.onehop && att_flag) att_merge_flag(ar, qg, part, out, T, tag, call, s);
++    else if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+     ck_launch("attn");
+ }
+@@ -1430,7 +1432,9 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
+     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
+     cudaStream_t s = (cudaStream_t) st;
+     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
+-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
++    static const bool att_flag = env_int("FNX_ATT_FLAG", 1) != 0;   // night.cu's merge: plain fp32 and a flag per block (0: tagged words)
++    if (ar.onehop && att_flag) att_merge_flag(ar, qg, part, out, T, tag, call, s);
++    else if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+     ck_launch("attn finish");
+ }
+diff --git a/engine/src/split/src/kernels.hpp b/engine/src/split/src/kernels.hpp
+index 3eb52e3ee..f985ad2b1 100644
+--- a/engine/src/split/src/kernels.hpp
++++ b/engine/src/split/src/kernels.hpp
+@@ -366,6 +366,8 @@ inline void ring_call_check(int call, const char* who) {
+ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m = {});
+ // the one-hop pushed window sum with plain fp16 pairs and a flag per block of `grid` (night.cu; FNX_RING_FLAG=1)
+ void ring_sum_flag(const Ring& r, float* x, int T, const unsigned* tag, int call, int grid, void* st, const RingMoe& m);
++// the one-hop attention merge with plain fp32 values and a flag per block (night.cu; FNX_ATT_FLAG, default 1): k_att_merge_a2a's sums in half the bytes
++void att_merge_flag(const AttRing& r, const float* qg, const float* part, float* out, int T, const unsigned* tag, int call, void* st);
+ 
+ // R += bo * 2 sigmoid(inj / HC) per stream: a pending write applied on its own (before the PLE block)
+ void hc_write(float* R, const float* bo, const float* inj, int T, void* st);
+diff --git a/engine/src/split/src/night.cu b/engine/src/split/src/night.cu
+index 0e9854a60..2c5d65d44 100644
+--- a/engine/src/split/src/night.cu
++++ b/engine/src/split/src/night.cu
+@@ -121,6 +121,68 @@ __global__ void __launch_bounds__(HD / 2) k_ap_unpack(const uint8_t* __restrict_
+     }
+ }
+ 
++
++// ---------------------------------------------------------------- the decode attention merge with plain fp32 values and a flag per block (FNX_ATT_FLAG=1)
++// k_att_merge_a2a (kernels.cu) pushes each partial value to its head's owner as a tagged 8-byte word (fp32 + the call's tag) and the owner spins
++// on every word: per row and attention layer each card sends 2 x 8 heads x 258 words x 8 bytes = 33 KB, and a card behind the chipset (PCIe 4.0
++// x4) waits on that. Here a block (head hl, row t) stores its partial for each other card as plain fp32 into that card's mailbox, fences (system
++// scope), then stores the call's tag into one flag of that card; it waits for the other cards' flags of (t, hl) in its own memory and merges the
++// NCARD partials in card order with att_merge's arithmetic: the same bits, half the bytes. Mailbox: the ring's `in` (sized for the tagged words)
++// holds [2 sets][NCARD - 1 slots][ATT_ROWS][ATT_OWN][HD + 2] floats in its first half, then the flags [2 sets][NCARD - 1 slots][ATT_ROWS][ATT_OWN].
++constexpr int AF_ROWS = 64, AF_OWN = NQH / NCARD, AF_W = HD + 2;   // kernels.cu's ATT_ROWS, ATT_OWN (att_merge_flag checks the ring's size)
++__device__ __forceinline__ void af_merge(float& m, float& z, float& a, float m2, float z2, float a2) {   // kernels.cu's att_merge
++    const float mn = fmaxf(m, m2);
++    const float w1 = m == -INFINITY ? 0.f : __expf(m - mn), w2 = m2 == -INFINITY ? 0.f : __expf(m2 - mn);
++    z = w1 * z + w2 * z2;
++    a = w1 * a + w2 * a2;
++    m = mn;
++}
++__global__ void __launch_bounds__(HD) k_att_merge_flag(AttRing r, const float* qg, const float* part, float* out, int T, const unsigned* tagp,
++                                                       int call) {
++    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
++    const int g = r.card, i = threadIdx.x, hl = blockIdx.x, t = blockIdx.y, set = (int) (tag & 1u);
++    constexpr size_t slot_sz = (size_t) AF_ROWS * AF_OWN * AF_W, set_sz = (NCARD - 1) * slot_sz, words = 2 * set_sz;
++    constexpr size_t fslot = (size_t) AF_ROWS * AF_OWN, fset = (NCARD - 1) * fslot;
++    auto slot_of = [](int sender, int owner) { return ((sender - owner - 1) % NCARD + NCARD) % NCARD; };   // 0 .. NCARD - 2 for sender != owner
++    const size_t at = ((size_t) t * AF_OWN + hl) * AF_W, fat = (size_t) t * AF_OWN + hl;
++    auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * AF_OWN + hl) * AF_W + k]; };
++    const bool dead = *(volatile const unsigned*) r.err & 1u;   // a peer never came before: no waits (every thread the same answer)
++    for (int c = 0; c < NCARD; ++c) {   // my partial of every other card's chunk, to its owner
++        if (c == g) continue;
++        float* in_c = (float*) r.peer_in[c] + set * set_sz + slot_of(g, c) * slot_sz + at;
++        in_c[i] = mine(c, i);
++        if (i < 2) in_c[HD + i] = mine(c, HD + i);
++    }
++    __threadfence_system();   // the stores are visible to the owners before the flags (fence-then-signal)
++    __syncthreads();
++    if (i < NCARD && i != g)
++        *(volatile unsigned*) ((unsigned*) ((float*) r.peer_in[i] + words) + set * fset + slot_of(g, i) * fslot + fat) = tag;
++    if (i < NCARD && i != g && !dead) {   // wait for card i's partial of my chunk
++        const volatile unsigned* f = (const unsigned*) ((const float*) r.in + words) + set * fset + slot_of(i, g) * fslot + fat;
++        const long long t0 = clock64();
++        while (*f != tag)
++            if (clock64() - t0 > 4000000000LL) {
++                atomicOr(r.err, 1u);
++                break;
++            }
++        __threadfence_system();
++    }
++    __syncthreads();
++    float m = 0.f, z = 0.f, a = 0.f;
++    for (int src = 0; src < NCARD; ++src) {   // in card order, as k_att_merge_a2a: the same on whichever card owns the chunk
++        float m2, z2, a2;
++        if (src == g) m2 = mine(g, HD), z2 = mine(g, HD + 1), a2 = mine(g, i);
++        else {
++            const volatile float* b = (const volatile float*) r.in + set * set_sz + slot_of(src, g) * slot_sz + at;
++            m2 = b[HD], z2 = b[HD + 1], a2 = b[i];
++        }
++        if (src == 0) m = m2, z = z2, a = a2;
++        else af_merge(m, z, a, m2, z2, a2);
++    }
++    const int hg = g * AF_OWN + hl;
++    out[((size_t) t * AF_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
++}
++
+ }  // namespace
+ 
+ size_t ap_packed_bytes(int row_heads) { return (size_t) row_heads * APC; }
+@@ -135,6 +197,14 @@ void ap_unpack(const void* src, int row_heads, float* dst, void* st) {
+     ck_launch("ap_unpack");
+ }
+ 
++void att_merge_flag(const AttRing& r, const float* qg, const float* part, float* out, int T, const unsigned* tag, int call, void* st) {
++    if (att_ring_words() != (size_t) 2 * (NCARD - 1) * AF_ROWS * AF_OWN * AF_W || attn_rows() != AF_ROWS)
++        throw std::runtime_error("att_merge_flag: the attention ring's layout is not the one night.cu was written for");
++    if (!r.onehop || T > AF_ROWS) throw std::runtime_error("att_merge_flag: the one-hop merge, at most ATT_ROWS rows");
++    k_att_merge_flag<<<dim3(AF_OWN, T), HD, 0, (cudaStream_t) st>>>(r, qg, part, out, T, tag, call);
++    ck_launch("att_merge (one hop, flags)");
++}
++
+ void ring_sum_flag(const Ring& r, float* x, int T, const unsigned* tag, int call, int grid, void* st, const RingMoe& m) {
+     static_assert((size_t) 2 * NCARD * MAXT * NP + 2 * NCARD * RF_MAXB <= (size_t) 2 * 2 * NCARD * MAXT * NP,
+                   "pk (sized for tagged 8-byte words) holds the 4-byte pairs and the flags");
+-- 
+2.53.0
+
