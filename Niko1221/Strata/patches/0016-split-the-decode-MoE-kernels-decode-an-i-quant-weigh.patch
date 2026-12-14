@@ -1,7 +1,7 @@
 From 4459ccc87f5168f4e9468bf4a0366cf66cafb4ff Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 03:03:48 +0100
-Subject: [PATCH 16/19] split: the decode MoE kernels decode an i-quant weight
+Subject: [PATCH 16/20] split: the decode MoE kernels decode an i-quant weight
  block once for all of a job's rows
 
 A decode job holds up to T rows (a window's tokens) routed to the same expert, and job_rows called ggml's vec_dot_<type>_q8_1 once per

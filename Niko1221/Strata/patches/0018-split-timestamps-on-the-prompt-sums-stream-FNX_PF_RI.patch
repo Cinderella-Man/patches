@@ -1,7 +1,7 @@
 From 664205363fb29f9ccbd6e4baddfefb3df92b54d7 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 03:04:13 +0100
-Subject: [PATCH 18/19] split: timestamps on the prompt sums' stream
+Subject: [PATCH 18/20] split: timestamps on the prompt sums' stream
  (FNX_PF_RING_MARK, on by default) and a trace of the prompt sums
  (FNX_PF_TRACE)
 

@@ -1,0 +1,249 @@
+From 0e1b486a126648f1429e65997688382706e01965 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 04:31:12 +0100
+Subject: [PATCH 20/20] split: the prompt attention's partials cross the cards
+ in fp16 (FNX_PF_ATT_F16, on by default); the trace follows the attention
+ exchange
+
+The prompt path splits attention by position: each card computes every head's partial over its share of the K/V cache (HD unnormalised
+sums, the max and the sum of the weights: 1,032 bytes a row and head) and sends the other cards their heads' partials through host
+memory: 2 x 33.8 MB out and in per 4,096-row chunk and attention layer. On three RTX 3090s, one behind the chipset on PCIe 4.0 x4,
+FNX_PF_TRACE (which now records each attention chunk's compute, sends, receives and merge) showed a chunk's merge waiting ~11-13 ms for the
+partials after a ~4.7 ms attention: ~280 ms of a 2.2 s pass of a 32K prompt.
+
+The partials now go as the normalised output acc / sum in fp16 (a weighted mean of fp16 V values, so in fp16's range) with the max and
+the sum in fp32: 520 bytes (night.cu k_ap_pack / k_ap_unpack, around the existing copies). The merge combines the cards' outputs with
+weights that sum to one, so the attention output carries at most one more fp16 rounding, of the size the next GEMM's (wo's) f16 input
+adds anyway. The merge's wait drops to ~5-7 ms; UD-IQ3_XXS 8K / 32K / 64K prompts 3,732 / 3,753 / 3,673 -> 3,877 / 3,897 / 3,799 tokens/s
+(+3.4-3.9 %), the same tokens in 4 of 5 requests. FNX_PF_ATT_F16=0 sends the fp32 partials as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/night.cu   | 45 ++++++++++++++++++
+ engine/src/split/src/prefill.cu | 81 ++++++++++++++++++++++++++++++++-
+ 2 files changed, 124 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/split/src/night.cu b/engine/src/split/src/night.cu
+index 56d32bcbf..0e9854a60 100644
+--- a/engine/src/split/src/night.cu
++++ b/engine/src/split/src/night.cu
+@@ -88,8 +88,53 @@ __global__ void k_ring_a2a_flag(Ring r, float* x, int T, const unsigned* tagp, i
+ }
+ 
+ 
++// ---------------------------------------------------------------- the prompt attention's partials across the cards in half the bytes (FNX_PF_ATT_F16, on)
++// A partial (k_pf_attn / k_pf_attn_i8, merged by k_pf_attn_merge) is HD unnormalised sums, the max and the sum of the weights: 1,032 bytes a row and
++// head. Sent instead as the normalised output acc / sum (a weighted mean of fp16 V values, so in fp16's range) in fp16 and the max and sum in
++// fp32: 520 bytes. The merge gets acc back as out * sum and combines the cards' outputs with weights that sum to one, so the attention output
++// carries at most one more fp16 rounding, of the size the next GEMM's (wo's) f16 input adds anyway.
++constexpr int APW = HD + 2, APC = HD * 2 + 8;
++__global__ void __launch_bounds__(HD / 2) k_ap_pack(const float* __restrict__ src, uint8_t* __restrict__ dst) {
++    const size_t b = blockIdx.x;
++    const int i = threadIdx.x;
++    const float* p = src + b * APW;
++    const float z = p[HD + 1], inv = z > 0.f ? 1.f / z : 0.f;
++    uint8_t* q = dst + b * APC;
++    reinterpret_cast<__half2*>(q)[i] = __floats2half2_rn(p[2 * i] * inv, p[2 * i + 1] * inv);
++    if (i == 0) {
++        reinterpret_cast<float*>(q + HD * 2)[0] = p[HD];
++        reinterpret_cast<float*>(q + HD * 2)[1] = z;
++    }
++}
++__global__ void __launch_bounds__(HD / 2) k_ap_unpack(const uint8_t* __restrict__ src, float* __restrict__ dst) {
++    const size_t b = blockIdx.x;
++    const int i = threadIdx.x;
++    const uint8_t* q = src + b * APC;
++    const float z = reinterpret_cast<const float*>(q + HD * 2)[1];
++    const float2 v = __half22float2(reinterpret_cast<const __half2*>(q)[i]);
++    float* p = dst + b * APW;
++    p[2 * i] = v.x * z;
++    p[2 * i + 1] = v.y * z;
++    if (i == 0) {
++        p[HD] = reinterpret_cast<const float*>(q + HD * 2)[0];
++        p[HD + 1] = z;
++    }
++}
++
+ }  // namespace
+ 
++size_t ap_packed_bytes(int row_heads) { return (size_t) row_heads * APC; }
++void ap_pack(const float* src, int row_heads, void* dst, void* st) {
++    if (row_heads <= 0) return;
++    k_ap_pack<<<row_heads, HD / 2, 0, (cudaStream_t) st>>>(src, (uint8_t*) dst);
++    ck_launch("ap_pack");
++}
++void ap_unpack(const void* src, int row_heads, float* dst, void* st) {
++    if (row_heads <= 0) return;
++    k_ap_unpack<<<row_heads, HD / 2, 0, (cudaStream_t) st>>>((const uint8_t*) src, dst);
++    ck_launch("ap_unpack");
++}
++
+ void ring_sum_flag(const Ring& r, float* x, int T, const unsigned* tag, int call, int grid, void* st, const RingMoe& m) {
+     static_assert((size_t) 2 * NCARD * MAXT * NP + 2 * NCARD * RF_MAXB <= (size_t) 2 * 2 * NCARD * MAXT * NP,
+                   "pk (sized for tagged 8-byte words) holds the 4-byte pairs and the flags");
+diff --git a/engine/src/split/src/prefill.cu b/engine/src/split/src/prefill.cu
+index 2b75385b9..0725e6df1 100644
+--- a/engine/src/split/src/prefill.cu
++++ b/engine/src/split/src/prefill.cu
+@@ -38,6 +38,11 @@
+ #include <vector>
+ 
+ namespace fnx {
++// night.cu: the prompt attention's partials (row-heads of HD + 2 floats) packed to fp16 outputs + fp32 max and sum, and back (FNX_PF_ATT_F16=1)
++size_t ap_packed_bytes(int row_heads);
++void ap_pack(const float* src, int row_heads, void* dst, void* st);
++void ap_unpack(const void* src, int row_heads, float* dst, void* st);
++constexpr int ATT_OWN_PF = NQH / NCARD;   // the heads a card owns (kernels.cu's ATT_OWN)
+ 
+ namespace {
+ 
+@@ -350,6 +355,10 @@ struct Engine::Pf {
+     // (s) and ends (e); summed up per card at the pass's end (with FNX_PF_TRACE=2 also every sum's times)
+     struct TraceSum { cudaEvent_t g, s, e; };
+     std::vector<TraceSum> trace;
++    // with it, per attention chunk: compute start and end (s), the sends done (st2), the receives copied (st3), the merge's start (after its
++    // waits) and end (s)
++    struct TraceAtt { cudaEvent_t c0, c1, sent, recv, m0, m1; int set; };
++    std::vector<TraceAtt> atrace;
+     int dev = 0;
+     unsigned seq = 0;
+ #if FNX_HIP
+@@ -380,6 +389,11 @@ struct Engine::Pf {
+     // piece as their flags arrive, so the merge reads device memory (reading the mapped host buffer from the merge kernel stalls its SMs at PCIe speed)
+     bool attn_dma = false;
+     float* arecv_dev[2] = {};
++    // FNX_PF_ATT_F16 (default 1, with attn_dma): the partials cross as fp16 outputs (ap_pack): this card's packed sends [NCARD - 1 targets][C rows]
++    // and its packed receives [NCARD - 1 slots][C rows] on the card; the host buffers (arecv) hold packed rows
++    bool att_f16 = false;
++    uint8_t* apack[2] = {};
++    uint8_t* arecv_c[2] = {};
+     cudaStream_t st3 = nullptr;
+     cudaEvent_t ev_r[2] = {}, ev_m[2] = {};   // ev_r: a set's copies done; ev_m: its merge done (the next copies into the buffer wait for it)
+     int pdev[NCARD];
+@@ -763,17 +777,35 @@ void pf_attn_send(Engine::Pf& p, int set, int g, int C, int r0, int nr, int i, u
+     const size_t blk = attn_prompt_block_floats(C), off = attn_prompt_block_floats(r0);
+     for (int d = 1; d < NCARD; ++d) {
+         const int k = (g + d) % NCARD, slot = (g - k + NCARD) % NCARD - 1;
+-        ckc(cudaMemcpyAsync(p.parecv[set][k] + slot * blk + off, p.apart[set] + k * blk + off,
+-                            attn_prompt_block_floats(nr) * sizeof(float), cudaMemcpyDefault, s), "attn copy");   // device -> host buffer
++        if (p.att_f16) {   // packed: [slot][C rows] of ap_packed_bytes(ATT_OWN) a row, in the target's host buffer
++            const size_t pb = ap_packed_bytes(ATT_OWN_PF), at = ((size_t) slot * C + r0) * pb, mine = ((size_t) (d - 1) * C + r0) * pb;
++            ap_pack(p.apart[set] + k * blk + off, nr * ATT_OWN_PF, p.apack[set] + mine, s);
++            ckc(cudaMemcpyAsync((uint8_t*) p.parecv[set][k] + at, p.apack[set] + mine, (size_t) nr * pb, cudaMemcpyDefault, s), "attn copy");
++        } else {
++            ckc(cudaMemcpyAsync(p.parecv[set][k] + slot * blk + off, p.apart[set] + k * blk + off,
++                                attn_prompt_block_floats(nr) * sizeof(float), cudaMemcpyDefault, s), "attn copy");   // device -> host buffer
++        }
+         cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) (p.paflags[set][k] + slot * ATT_PIECES_MAX + i), seq, 0), "attn flag");
+     }
+ }
+ 
+ // a prompt chunk's attention and the sends of its exchange (buffer set `set`): each piece of the rows' partials goes to
+ // its heads' cards (on st2) while the next piece is computed
++static bool pf_trace_on() {
++    static const bool on = env_flag("FNX_PF_TRACE");
++    return on;
++}
+ void pf_attn_start(Engine::Pf& p, CardBuf& b, uint16_t* kc, uint16_t* vc, int g, int C, int set, cudaStream_t s) {
+     const unsigned seq = p.att_seq[set] = ++p.seq;
+     const int n = p.att_pieces;
++    Engine::Pf::TraceAtt* ta = nullptr;
++    if (pf_trace_on()) {
++        p.atrace.push_back({});
++        ta = &p.atrace.back();
++        ta->set = set;
++        for (cudaEvent_t* e : {&ta->c0, &ta->c1, &ta->sent, &ta->recv, &ta->m0, &ta->m1}) ckc(cudaEventCreate(e), "trace event");
++        ckc(cudaEventRecord(ta->c0, s), "trace");
++    }
+     for (int i = 0; i < n; ++i) {
+         const int r0 = (int) ((long) C * i / n), r1 = (int) ((long) C * (i + 1) / n);
+         attn_prompt(p.qg, kc, vc, b.pg, p.ctl, p.cells, p.ncells, g, C, r0, r1 - r0, p.apart[set], s);
+@@ -782,6 +814,10 @@ void pf_attn_start(Engine::Pf& p, CardBuf& b, uint16_t* kc, uint16_t* vc, int g,
+         pf_attn_send(p, set, g, C, r0, r1 - r0, i, seq, b.st2);
+     }
+     ckc(cudaEventRecord(p.ev_j[set], b.st2), "attn event");
++    if (ta) {
++        ckc(cudaEventRecord(ta->c1, s), "trace");
++        ckc(cudaEventRecord(ta->sent, b.st2), "trace");
++    }
+     if (p.attn_dma) {
+         const size_t blk = attn_prompt_block_floats(C);
+         ckc(cudaStreamWaitEvent(p.st3, p.ev_m[set], 0), "attn recv reuse");
+@@ -790,11 +826,17 @@ void pf_attn_start(Engine::Pf& p, CardBuf& b, uint16_t* kc, uint16_t* vc, int g,
+             const size_t off = attn_prompt_block_floats(r0);
+             for (int slot = 0; slot < NCARD - 1; ++slot) {
+                 cud(cuStreamWaitValue32((CUstream) p.st3, (CUdeviceptr) (p.aflags[set] + slot * ATT_PIECES_MAX + i), seq, CU_STREAM_WAIT_VALUE_GEQ), "attn wait (dma)");
++                if (p.att_f16) {
++                    const size_t pb = ap_packed_bytes(ATT_OWN_PF), at = ((size_t) slot * C + r0) * pb;
++                    ckc(cudaMemcpyAsync(p.arecv_c[set] + at, (const uint8_t*) p.arecv[set] + at, (size_t) (r1 - r0) * pb, cudaMemcpyDefault, p.st3), "attn recv copy");
++                    continue;
++                }
+                 ckc(cudaMemcpyAsync(p.arecv_dev[set] + slot * blk + off, p.arecv[set] + slot * blk + off, attn_prompt_block_floats(r1 - r0) * sizeof(float),
+                                     cudaMemcpyDefault, p.st3), "attn recv copy");   // host buffer -> device, on the copy engine
+             }
+         }
+         ckc(cudaEventRecord(p.ev_r[set], p.st3), "attn event");
++        if (ta) ckc(cudaEventRecord(ta->recv, p.st3), "trace");
+     }
+ }
+ // its merge into att once the other cards' pieces are here and this card's sends are done; qg must still be the
+@@ -803,7 +845,15 @@ void pf_attn_finish(Engine::Pf& p, int g, int C, int set, cudaStream_t s) {
+     if (p.attn_dma) {
+         ckc(cudaStreamWaitEvent(s, p.ev_r[set], 0), "attn recv join");
+         ckc(cudaStreamWaitEvent(s, p.ev_j[set], 0), "attn join");
++        Engine::Pf::TraceAtt* ta = nullptr;   // the chunk's record: the last one started on this set
++        if (pf_trace_on())
++            for (auto it = p.atrace.rbegin(); it != p.atrace.rend(); ++it)
++                if (it->set == set) { ta = &*it; break; }
++        if (ta) ckc(cudaEventRecord(ta->m0, s), "trace");
++        if (p.att_f16)   // the slots' packed rows into the merge's layout ([slot][C rows][ATT_OWN][HD + 2]: slot blocks of C rows, as packed)
++            ap_unpack(p.arecv_c[set], (NCARD - 1) * C * ATT_OWN_PF, p.arecv_dev[set], s);
+         attn_prompt_merge(p.apart[set] + (size_t) g * attn_prompt_block_floats(C), p.arecv_dev[set], p.qg, p.att, C, g, s);
++        if (ta) ckc(cudaEventRecord(ta->m1, s), "trace");
+         ckc(cudaEventRecord(p.ev_m[set], s), "attn merge event");
+         return;
+     }
+@@ -1045,6 +1095,15 @@ void Engine::prefill_alloc() {
+ #else
+         p->attn_dma = env_int("FNX_PFX_ATTN_DMA", 1) != 0;   // on by default (3.3-5.6% on 32K and 62.9K IQ3_S prompts, bit-identical logits); FNX_PFX_ATTN_DMA=0 turns it off
+ #endif
++        // FNX_PF_ATT_F16 (default 1; 0: the fp32 partials): see night.cu's k_ap_pack. Three RTX 3090s, one on PCIe 4.0 x4: a chunk's merge waited
++        // ~11-13 ms for the partials after the attention, ~5-7 ms in fp16; 8K-64K prompts +3.4-3.9 %, the same tokens in 4 of 5 requests
++        if (p->attn_dma && env_int("FNX_PF_ATT_F16", 1) != 0) {
++            p->att_f16 = true;
++            for (int s2 = 0; s2 < 2; ++s2) {
++                p->apack[s2] = palloc<uint8_t>((NCARD - 1) * ap_packed_bytes(pf_c_ * ATT_OWN_PF));
++                p->arecv_c[s2] = palloc<uint8_t>((NCARD - 1) * ap_packed_bytes(pf_c_ * ATT_OWN_PF));
++            }
++        }
+         if (p->attn_dma) {
+             for (int s2 = 0; s2 < 2; ++s2) {
+                 p->arecv_dev[s2] = palloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
+@@ -1894,6 +1953,24 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+                     cudaEventElapsedTime(&e0, p.trace.front().g, p.trace[i].e);
+                     std::fprintf(stderr, "pftrace %d %zu %.3f %.3f %.3f\n", c, i, g, s0, e0);
+                 }
++            if (!p.atrace.empty()) {   // attention chunks: medians of compute, sends after compute, receives after compute, the merge's wait and its time
++                std::vector<float> cmp, snd, rcv, wt, mrg;
++                for (const Pf::TraceAtt& a : p.atrace) {
++                    float v = 0;
++                    cudaEventElapsedTime(&v, a.c0, a.c1), cmp.push_back(v);
++                    cudaEventElapsedTime(&v, a.c1, a.sent), snd.push_back(v);
++                    cudaEventElapsedTime(&v, a.c1, a.recv), rcv.push_back(v);
++                    cudaEventElapsedTime(&v, a.c1, a.m0), wt.push_back(v);
++                    cudaEventElapsedTime(&v, a.m0, a.m1), mrg.push_back(v);
++                }
++                auto med = [](std::vector<float> x) { std::sort(x.begin(), x.end()); return x.empty() ? 0.f : x[x.size() / 2]; };
++                auto sum = [](const std::vector<float>& x) { double t = 0; for (float v : x) t += v; return t; };
++                std::fprintf(stderr, "prefill trace card %d: %zu attention chunks: compute %.2f ms (median), sends done %.2f after it, receives %.2f, merge starts %.2f "
++                             "after it (%.0f ms in all), merge %.2f\n", c, p.atrace.size(), med(cmp), med(snd), med(rcv), med(wt), sum(wt), med(mrg));
++                for (Pf::TraceAtt& a : p.atrace)
++                    for (cudaEvent_t e : {a.c0, a.c1, a.sent, a.recv, a.m0, a.m1}) cudaEventDestroy(e);
++                p.atrace.clear();
++            }
+             if (c == NCARD - 1) ++pass_no;
+             for (Pf::TraceSum& t : p.trace)
+                 for (cudaEvent_t e : {t.g, t.s, t.e}) cudaEventDestroy(e);
+-- 
+2.53.0
+

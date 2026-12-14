@@ -1,7 +1,7 @@
 From b9c4a5caf966832ef93e3138f611549e9b1462b2 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 07:59:31 +0100
-Subject: [PATCH 12/19] split: lock the PLE and token tables after the experts
+Subject: [PATCH 12/20] split: lock the PLE and token tables after the experts
  are placed, in the RAM page-locked buffers leave
 
 The host-read tables (per_layer_token_embd, token_embd: 29.5 GB in Qwen3.8-Flash-Next's GGUFs, 54 GB in a Q8_0 one) were locked

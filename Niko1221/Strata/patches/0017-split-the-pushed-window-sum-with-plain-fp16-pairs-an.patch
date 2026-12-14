@@ -1,7 +1,7 @@
 From 8abb5f16ab769c1e9ba98ce34f6cba4ef62b25e7 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 03:03:48 +0100
-Subject: [PATCH 17/19] split: the pushed window sum with plain fp16 pairs and
+Subject: [PATCH 17/20] split: the pushed window sum with plain fp16 pairs and
  a flag per block (FNX_RING_FLAG, on by default)
 
 With the CUDA peer push a decode window's sum (k_ring_a2a_push) stores each fp16 pair as a tagged 8-byte word, half of it the tag that

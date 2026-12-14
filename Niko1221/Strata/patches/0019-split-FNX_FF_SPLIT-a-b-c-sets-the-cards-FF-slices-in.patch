@@ -1,7 +1,7 @@
 From 0876a5f9e6d4df0666e54a9d8a7a506eaad224ed Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 03:04:13 +0100
-Subject: [PATCH 19/19] split: FNX_FF_SPLIT=a,b,c sets the cards' FF slices in
+Subject: [PATCH 19/20] split: FNX_FF_SPLIT=a,b,c sets the cards' FF slices in
  32-value blocks
 
 The routed and shared experts' FF width (640 on Flash Next) is dealt in whole 32-value blocks, the first cards one more when they do not

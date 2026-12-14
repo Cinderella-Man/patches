@@ -11,9 +11,10 @@ computes a share of every layer, so all of them work on every token), faster and
 - **bartowski's quants run on it too** (0015): llama.cpp's quantizer gives some layers' up experts another type than their
   gate (Q4_K_M: Q6_K up beside Q4_K gate) and keeps the model's MTP layer in the file; the engine refused both. Now such a
   layer runs its gate and up as two launches into the same buffer, Q6_K experts are read, and the MTP layer is skipped.
-- **Faster on three power-capped RTX 3090s** (0016-0018, on by default, the same tokens): the decode MoE kernels decode each i-quant
-  weight block once for all of a job's rows (decode rounds 2-5 % shorter), the pushed window sums carry half the bytes, and timestamps
-  on the prompt sums' stream make 8K-32K prompts 3-4 % faster. 0018 also adds `FNX_PF_TRACE`, a per-pass trace of the prompt sums.
+- **Faster on three power-capped RTX 3090s** (0016-0018 and 0020, on by default): the decode MoE kernels decode each i-quant weight
+  block once for all of a job's rows (decode rounds 2-5 % shorter), the pushed window sums carry half the bytes, timestamps on the
+  prompt sums' stream make 8K-32K prompts 3-4 % faster (all three: the same tokens), and the prompt attention's partials cross the
+  cards in fp16 (+3.4-3.9 %, one more fp16 rounding). 0018 also adds `FNX_PF_TRACE`, a per-pass trace of the prompt's exchanges.
 - **Models bigger than your RAM's share for experts run at all** (0014, opt-in): Swift-1.5 Q4_K_M (75 GiB of experts)
   went from 2 to 244 / 1,362 / 2,361 prompt tokens/s at 1K / 8K / 32K on three RTX 3090s and 121 GiB of RAM.
 - **A model too big for your RAM no longer freezes the machine** (0011, 0012): the engine keeps a page-locked copy of
@@ -61,6 +62,7 @@ nearly so.
 | `0017-split-the-pushed-window-sum-with-plain-fp16-pairs-...` | with the CUDA peer push, a decode window's sum sends 4-byte fp16 pairs and one flag per block instead of tagged 8-byte words: half the bytes, the same sums (`FNX_RING_FLAG=0` for the old words) | new |
 | `0018-split-timestamps-on-the-prompt-sums-stream-...` | `FNX_PF_RING_MARK` (default 2): timing events on the prompt sums' stream around each sum, +3-4 % on 8K-32K prompts with NCCL, the same tokens; `FNX_PF_TRACE=1/2`: the sums' and the stream's times per pass | new |
 | `0019-split-FNX_FF_SPLIT-...` | `FNX_FF_SPLIT=a,b,c`: the cards' FF slices in 32-value blocks (a tool; the even split stayed fastest on three RTX 3090s) | new, opt-in |
+| `0020-split-the-prompt-attention-s-partials-cross-the-...` | the prompt attention's partials cross the cards as fp16 outputs (520 instead of 1,032 bytes a row and head): with one card on PCIe 4.0 x4, 8K-64K prompts +3.4-3.9 %; at most one more fp16 rounding of the attention output, the same tokens in 4 of 5 requests (`FNX_PF_ATT_F16=0` for the fp32 partials); `FNX_PF_TRACE` also times the attention exchange | new |
 
 ## Measured
 

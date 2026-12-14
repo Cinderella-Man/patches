@@ -1,7 +1,7 @@
 From aa093a9b20557525fe6dd539ac28ced6640a89a3 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 00:03:33 +0100
-Subject: [PATCH 09/19] split: keep Strata's Q2_0 routed experts at 2.5 bits a
+Subject: [PATCH 09/20] split: keep Strata's Q2_0 routed experts at 2.5 bits a
  value (32-value halves) instead of repacking them to Q4_0
 
 The loader repacked every routed Q2_0 tensor (64 values in 18 bytes) to Q4_0 blocks (32 values in 18 bytes), because the cards' FF
