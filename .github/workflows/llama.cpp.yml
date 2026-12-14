@@ -71,29 +71,22 @@ jobs:
           git -C llama.cpp checkout -q ${{ needs.apply.outputs.llama }}
           GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost patches/ggml-org/llama.cpp/apply.sh -C llama.cpp --all
 
-      # As llama.cpp's own Vulkan job (build-vulkan.yml, ubuntu-llvmpipe).
+      # As llama.cpp's own Vulkan job (build-vulkan.yml, ubuntu-llvmpipe). No Vulkan SDK: since llama.cpp's #33639 the
+      # build fetches and compiles Shaderc itself and needs only the Vulkan headers and loader.
       - name: Dependencies
         run: |
           sudo add-apt-repository -y ppa:kisak/kisak-mesa
           sudo apt-get update -y
-          sudo apt-get install -y build-essential mesa-vulkan-drivers libxcb-xinput0 libxcb-xinerama0 libxcb-cursor-dev libssl-dev
-
-      - name: Vulkan SDK
-        run: |
-          version=$(curl -fsSL https://vulkan.lunarg.com/sdk/latest/linux.txt)
-          mkdir vulkan_sdk
-          curl -fsSL "https://sdk.lunarg.com/sdk/download/$version/linux/vulkan_sdk.tar.xz" | tar -xJ -C vulkan_sdk --strip-components=1
+          sudo apt-get install -y build-essential libvulkan-dev mesa-vulkan-drivers libssl-dev
 
       - name: Build
         run: |
-          source vulkan_sdk/setup-env.sh
           cd llama.cpp
           cmake -B build -DGGML_NATIVE=OFF -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build build --config Release -j $(nproc)
 
       - name: Test
         run: |
-          source vulkan_sdk/setup-env.sh
           cd llama.cpp/build
           export GGML_VK_VISIBLE_DEVICES=0
           export GGML_VK_DISABLE_F16=1

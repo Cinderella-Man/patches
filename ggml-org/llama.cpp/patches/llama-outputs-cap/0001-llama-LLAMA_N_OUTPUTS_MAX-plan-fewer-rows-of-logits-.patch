@@ -18,10 +18,10 @@ a message instead of the assert in output_reserve. Without the variable nothing 
  1 file changed, 20 insertions(+)
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 802516be1..344e9c818 100644
+index bed8b22cf..0f1f3c3a6 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -331,6 +331,20 @@ llama_context::llama_context(
+@@ -362,6 +362,20 @@ llama_context::llama_context(
      cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
  
      cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
@@ -42,7 +42,7 @@ index 802516be1..344e9c818 100644
      cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
              cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
  
-@@ -2262,6 +2276,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2301,6 +2315,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          return -1;
      }
  
@@ -52,6 +52,6 @@ index 802516be1..344e9c818 100644
 +        return -1;
 +    }
 +
-     if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
-         LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
-         return -1;
+     const uint32_t n_spans_max = llm_graph_n_spans_max(cparams);
+     if (balloc->get_n_spans() > n_spans_max) {
+         LLAMA_LOG_ERROR("%s: too many spans, n_spans = %u > %u\n", __func__, balloc->get_n_spans(), n_spans_max);

@@ -47,7 +47,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 79 insertions(+), 4 deletions(-)
 
 diff --git a/src/models/models.h b/src/models/models.h
-index c0ce9005f..74b5975ca 100644
+index 5f847b120..8afb55a6d 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -2999,12 +2999,14 @@ struct llama_model_qwen35 : public llama_model_base {

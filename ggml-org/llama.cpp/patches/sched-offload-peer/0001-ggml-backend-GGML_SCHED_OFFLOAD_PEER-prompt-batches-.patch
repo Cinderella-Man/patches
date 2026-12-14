@@ -318,10 +318,10 @@ index 560dc94d6..9a4448e3a 100644
      ggml_gallocr_free(sched->galloc);
      ggml_free(sched->ctx);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8ebd66b5d..328221eed 100644
+index bcc659d78..a6d7f7d91 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -4434,10 +4434,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3691,10 +3691,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
  
      // check if all the sources are allocated on this device
@@ -338,10 +338,10 @@ index 8ebd66b5d..328221eed 100644
              }
          }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 344e9c818..2216b5727 100644
+index 0f1f3c3a6..a31028b64 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -3334,7 +3334,13 @@ llm_graph_cb llama_context::graph_get_cb() const {
+@@ -3374,7 +3374,13 @@ llm_graph_cb llama_context::graph_get_cb() const {
          // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
          // FIXME: fix in ggml_backend_sched
          const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
@@ -357,10 +357,10 @@ index 344e9c818..2216b5727 100644
                  const auto & dev_layer = model.dev_layer(il);
                  for (const auto & backend : backends) {
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 89b34c2ab..61a61b382 100644
+index 1db3be83e..994f99410 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -4354,6 +4354,14 @@ void llm_graph_context::build_conv_state_store(
+@@ -4363,6 +4363,14 @@ void llm_graph_context::build_conv_state_store(
                  conv_x->nb[1], conv_x->nb[2],
                  ggml_row_size(conv_x->type, n));
  
