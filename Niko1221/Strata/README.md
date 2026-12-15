@@ -138,7 +138,7 @@ What each part adds, UD-IQ3_XXS, prompt tokens per second at 8K / 32K and genera
 | plus every expert in the cards' memory (`FNX_EXPERT_RAM_GIB=0`) | 3,600 / 3,621; 1K prompts 2,245 instead of 1,663 | 201 |
 
 **Two cards of different sizes** (0024, 0025): an RTX 3090 + RTX 3060 (24 + 12 GB, PCIe 3.0 x8 each), Intel Core
-i9-10900KF (no P2P between its slots), 123 GiB of RAM, GSQ-RCO IQ3_S (82 GB, 47 GiB of routed experts), DFlash2, 8K
+i9-10900KF (no P2P between its slots), 123 GiB of RAM, GSQ-RCO IQ3_S (84 GB, 47 GiB of routed experts), DFlash2, 8K
 real-text prompts, NVIDIA's NCCL 2.32.7 (`FNX_PF_NCCL=1`, through system RAM on this CPU), `FNX_EXPERT_RAM_GIB` unset with
 0025. Prompt tokens/s, then decode ms a round (shorter is faster):
 
