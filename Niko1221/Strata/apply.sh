@@ -61,4 +61,6 @@ echo "To undo: git -C $top reset --hard $(git rev-parse --short "$start")"
 echo
 echo "Build the all-cards split engine (NVIDIA, Linux; ARCH is your cards' compute capability, 86 for RTX 30, 89 for RTX 40;"
 echo "CARDS the card counts to build; PEER=1 adds the peer push, which needs a driver that allows P2P between your cards):"
-echo "  SRC=$top B=$top/build-split CUDA=/usr/local/cuda ARCH=86 CARDS=\"2 3\" PEER=1 $top/tools/packaging/build_split_cuda.sh"
+echo "  SRC=$top B=$top/build-split CUDA=/usr/local/cuda ARCH=86 CARDS=\"2 3\" PEER=1 bash $top/tools/packaging/build_split_cuda.sh"
+echo "Cards of different memory sizes: add FF_MAX=448 for two cards (the widest slice one card may take), then run with"
+echo "FNX_FF_SPLIT=mem (0024, 0025)."

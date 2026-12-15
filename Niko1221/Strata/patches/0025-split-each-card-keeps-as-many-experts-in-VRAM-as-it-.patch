@@ -1,0 +1,345 @@
+From 7b35ecd49f18a22e2999d622d6b09f6dc38365ba Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 15:32:48 +0100
+Subject: [PATCH 25/25] split: each card keeps as many experts in VRAM as it
+ has room for (FNX_EXPERT_PER_CARD), and a cache too big for a card moves
+ experts to RAM instead of failing
+
+The expert cache kept one resident set for every card (Model::resident). On cards of different sizes the smallest card set it:
+the bigger card's VRAM stayed partly empty while its slices of the experts in RAM crossed its link in every prompt pass. Now a
+card whose VRAM is short (the engine's arena check, or the load) puts more of the coldest experts in RAM on that card alone
+(ram_extra_card, resident_card, resident_of); the prompt path's stages, the choice to stage at all and the windows' cache plan
+follow each card's own set. FNX_EXPERT_PER_CARD=0 keeps one set for all cards, as before.
+
+The load allocated the slots outside the arena without a check: with FNX_EXPERT_RAM_GIB at its default (3) a model far bigger
+than the cards' memory stopped with "card 1: expert cache: slots: out of memory". Up::expert_cache now compares every pool's
+slots and the arena's 512 MiB reserve with the card's free VRAM first; when they do not fit, nothing is allocated, and the
+model puts that many more of the coldest experts in RAM (on that card) and places them again (8 rounds at most). A
+configuration that started before passes this check: the engine's own arena check is stricter.
+
+RTX 3090 + RTX 3060 (24 + 12 GB, PCIe 3.0 x8 each), Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 8K real-text prompts, NVIDIA's NCCL
+2.32.7 (FNX_PF_NCCL=1), FNX_EXPERT_RAM_GIB unset; prompt tokens/s, then decode ms a round:
+
+  split (FNX_FF_SPLIT)   one set (before)    each card its own
+  even 10,10             714, 103.5          732, 103.6
+  13,7 (mem)             541, 94.8           1,287, 71.0
+  12,8                   -                   1,388, 73.2
+  14,6                   583, 74.7           1,029, 57.5
+
+The tokens are the same as with one set at the same split: only the experts' places change. In an 8K pass the even split
+copied 17.2 GiB of experts in and read 2.2 GiB in place on each card; at 13,7 the RTX 3090 copies 14.7 GiB (0.8 in place)
+and the RTX 3060 12.1 GiB. With FNX_EXPERT_PER_CARD=0 this build gives the old numbers and tokens (716 and 583).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/src/engine.cu  |  17 +++--
+ engine/src/split/src/engine.hpp |   9 ++-
+ engine/src/split/src/model.cpp  | 116 ++++++++++++++++++++++++++------
+ engine/src/split/src/model.hpp  |  10 +++
+ engine/src/split/src/prefill.cu |   9 ++-
+ 5 files changed, 131 insertions(+), 30 deletions(-)
+
+diff --git a/engine/src/split/src/engine.cu b/engine/src/split/src/engine.cu
+index b16f71a03..210a3daef 100644
+--- a/engine/src/split/src/engine.cu
++++ b/engine/src/split/src/engine.cu
+@@ -380,6 +380,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+         for (int round = 0;; ++round) {
+             int more = 0;
+             size_t short_mib = 0;
++            int more_c[NCARD] = {};   // FNX_EXPERT_PER_CARD: each card's own
+             for (int c = 0; c < NCARD; ++c) {
+                 const ExpertCache& ec = m.cards[c].ec;
+                 if (ec.arena_pool < 0) throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has no arena pool");
+@@ -390,17 +391,25 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+                              need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * kvp_page(c) * sizeof(uint16_t) +
+                                     2 * pf_stage_bytes(c);
+                 if (fr < need) {   // 256 MiB more than short, so the next engine's few MiB of drift place nothing again
+-                    more = std::max(more, (int) ((need - fr + (256u << 20) + sb - 1) / sb));
++                    more_c[c] = (int) ((need - fr + (256u << 20) + sb - 1) / sb);
++                    more = std::max(more, more_c[c]);
+                     short_mib = std::max(short_mib, (need - fr) >> 20);
++                    if (m.per_card)
++                        std::fprintf(stderr, "fnx: VRAM short by %zu MiB on card %d: %d more of the coldest experts to RAM on it\n", (need - fr) >> 20, c,
++                                     more_c[c]);
+                 }
+             }
+             if (!more) break;
+             if (round == 8) throw std::runtime_error("FNX_ARENA: VRAM still short after placing the experts again 8 times");
+             // two 32 GB cards are short by design; on three or more the experts fit unless something else holds VRAM
+-            std::fprintf(stderr, "fnx: VRAM short by %zu MiB on a card%s: %d more of the coldest experts to RAM\n", short_mib,
+-                         NCARD >= 3 ? " (another process on it?)" : "", more);
++            if (!m.per_card)
++                std::fprintf(stderr, "fnx: VRAM short by %zu MiB on a card%s: %d more of the coldest experts to RAM\n", short_mib,
++                             NCARD >= 3 ? " (another process on it?)" : "", more);
+             m.free_experts();
+-            m.ram_extra += more;
++            if (m.per_card)
++                for (int c = 0; c < NCARD; ++c) m.ram_extra_card[c] += more_c[c];
++            else
++                m.ram_extra += more;
+             m.place_experts();
+         }
+         prefill_stages();
+diff --git a/engine/src/split/src/engine.hpp b/engine/src/split/src/engine.hpp
+index 3fe9cf17a..c6c4a6c65 100644
+--- a/engine/src/split/src/engine.hpp
++++ b/engine/src/split/src/engine.hpp
+@@ -335,9 +335,12 @@ private:
+     std::vector<int> graph_key(const std::vector<int>& lanes) const;   // a window graph's: the lanes, their tables, cache_live()
+     // the expert cache can miss: experts in RAM, or an arena lending (with nothing lent every expert is in a slot and
+     // the windows skip the plan and copy)
+-    bool cache_live() const {
+-        const ExpertCache& ec = m_.cards[0].ec;
+-        return ec.n_slots && (!arena_cap_ || !ec.arena_full || arena_w_ > arena_base_);
++    bool cache_live() const {   // FNX_EXPERT_PER_CARD: the cards' caches may differ, so any card's
++        for (int c = 0; c < NCARD; ++c) {
++            const ExpertCache& ec = m_.cards[c].ec;
++            if (ec.n_slots && (!arena_cap_ || !ec.arena_full || arena_w_ > arena_base_)) return true;
++        }
++        return false;
+     }
+     void dump_dev(const std::string& name, int layer, const float* p, int T, int n);
+     // FNX_PRECAP: the batched window graphs of T rows are kept by their layout (up to FNX_PRECAP_GRAPHS in all, least recently used out)
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index d9695feef..f517f3023 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -278,6 +278,14 @@ TypeInfo block32(const Tensor& t) {
+     return ti;
+ }
+ 
++// a card's expert cache whose slots do not fit its free VRAM (Up::expert_cache): the bytes it is short of (every pool's slots and the
++// arena's reserve, less what is free) and a slot's mean size, so that Model puts that many more of the coldest experts in RAM on it
++// and places them again instead of failing on cudaMalloc
++struct ExpertVramShort : std::runtime_error {
++    size_t short_bytes, slot_bytes;
++    ExpertVramShort(size_t s, size_t b, const std::string& what) : std::runtime_error(what), short_bytes(s), slot_bytes(b) {}
++};
++
+ struct Up {
+     CardW& c;
+     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
+@@ -372,6 +380,23 @@ struct Up {
+                 if (b > most) most = b, ec.arena_pool = p;
+             }
+         }
++        {   // every pool's slots and the arena's reserve must fit the card's free VRAM (the arena pool's are taken later, by the
++            // engine, but what loads between, the draft layer and the prompt path's buffers, takes from that room): when they do
++            // not, nothing is allocated and the card is short
++            const size_t reserve = 512ull << 20;
++            size_t need = 0, n_all = 0;
++            for (int l = 0; l < NL; ++l) {
++                const int p = ec.pool_of[l];
++                size_t n = 0;
++                for (int e = 0; e < NEXP; ++e) n += res[(size_t) l][(size_t) e] ? 1 : 0;
++                need += n * (sizes[(size_t) p].first + sizes[(size_t) p].second), n_all += n;
++            }
++            size_t fr = 0, tot = 0;
++            ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
++            if (n_all && fr < need + reserve)
++                throw ExpertVramShort(need + reserve - fr, need / n_all,
++                                      "expert cache: slots: " + std::to_string(need >> 20) + " MiB, " + std::to_string(fr >> 20) + " MiB free");
++        }
+         std::vector<int> owner, slot_of((size_t) NL * NEXP, -1);
+         for (int p = 0; p < ec.n_pools; ++p) {
+             ec.s0[p] = (int) owner.size();
+@@ -807,7 +832,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
+ // once this card is through with it.
+ // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
+ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
+-               Store* store, bool host_experts, bool trim) {
++               Store* store, bool host_experts, bool trim, ExpertVramShort* vram_short) {
+     ck(cudaSetDevice(c.dev), "cudaSetDevice");
+     Up up{c, store};
+     up.trim = trim;
+@@ -943,7 +968,12 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+         const size_t before = c.bytes;
+         Up ue{c, store, &c.expert_mem};
+         ue.trim = trim;
+-        ue.expert_cache(resident, hgu, hdn, arena_score);
++        try {
++            ue.expert_cache(resident, hgu, hdn, arena_score);
++        } catch (const ExpertVramShort& e) {   // the model places the experts again with more in RAM (Model::more_to_ram)
++            *vram_short = e;
++            c.ec_host_gu = hgu, c.ec_host_dn = hdn;
++        }
+         c.expert_bytes = c.bytes - before;
+     } else if (host_experts) c.ec_host_gu = hgu, c.ec_host_dn = hdn;   // the holder: placed by a worker
+ }
+@@ -1601,11 +1631,12 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+     Stager st(g, stage_groups(g), NCARD);
+     std::vector<std::thread> th;
+     std::vector<std::string> errs(NCARD);
++    std::vector<ExpertVramShort> vshort(NCARD, ExpertVramShort(0, 0, ""));
+     for (int c = 0; c < NCARD; ++c)
+         th.emplace_back([&, c] {
+             try {
+                 load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
+-                          how == Load::HOLD || !resident.empty(), host_trim);
++                          how == Load::HOLD || !resident.empty(), host_trim, &vshort[(size_t) c]);
+             } catch (const std::exception& e) {
+                 errs[c] = e.what();
+                 st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
+@@ -1620,6 +1651,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+     if (cache < 0.05 * (disk + cache)) std::snprintf(rate, sizeof rate, " at %.2f GB/s", disk / st.read_seconds());
+     std::fprintf(stderr, "fnx: weights read in %.1f s of reading (%.1f GB from the disk%s, %.1f GB from the page cache), placed in %.1f s\n",
+                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++    {   // a card whose expert cache did not fit: more of the coldest experts in RAM (on it), and every card's placed again
++        size_t sb[NCARD], ss[NCARD];
++        for (int c = 0; c < NCARD; ++c) sb[c] = vshort[(size_t) c].short_bytes, ss[c] = vshort[(size_t) c].slot_bytes;
++        if (more_to_ram(sb, ss, 0)) {
++            free_experts();
++            place_experts();
++        }
++    }
+ #if !FNX_27B
+     if (!host_trim) lock_host_tables(ple_table, tok_embd);   // with the host trim: after it (lock_host_tables_now)
+ #endif
+@@ -1636,6 +1675,7 @@ void Model::choose_residency() {
+     if (arena_s && std::strcmp(arena_s, "0") && std::strcmp(arena_s, "1"))
+         throw std::runtime_error(std::string("fnx: FNX_ARENA: 0 or 1, not '") + arena_s + "'");
+     arena = !arena_s || !std::strcmp(arena_s, "1");
++    per_card = env_int("FNX_EXPERT_PER_CARD", 1) != 0;
+     const bool cache = !(ram_s && !std::strcmp(ram_s, "off"));
+     double ram_gib = 3.0;
+     if (ram_s && cache) {
+@@ -1677,9 +1717,35 @@ void Model::choose_residency() {
+         resident = std::move(plan.resident);
+         std::fprintf(stderr, "fnx: %d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s\n", plan.count, NL * NEXP, plan.moved / (1ull << 30), prof,
+                      ram_extra ? (" (" + std::to_string(ram_extra) + " of them because VRAM was short)").c_str() : "");
++        // a card that was short keeps fewer: the same ranking, its own count (the others' coldest and more)
++        for (int c = 0; c < NCARD; ++c) {
++            resident_card[c].clear();
++            if (!ram_extra_card[c]) continue;
++            auto pc = expert_residency(sizes, score, NEXP, EXPERT_WINDOW_SLOTS, want, ram_extra + ram_extra_card[c]);
++            resident_card[c] = std::move(pc.resident);
++            std::fprintf(stderr, "fnx: card %d: %d of %d routed experts (%.1f GiB of whole experts) in RAM, %d more than the others because its VRAM was short\n",
++                         c, pc.count, NL * NEXP, pc.moved / (1ull << 30), ram_extra_card[c]);
++        }
+     }
+ }
+ 
++bool Model::more_to_ram(const size_t* short_bytes, const size_t* slot_bytes, int round) {
++    int most = 0;
++    for (int c = 0; c < NCARD; ++c) {
++        if (!short_bytes[c]) continue;
++        // 256 MiB more than short, so that a few MiB of drift place nothing again
++        const int more = (int) ((short_bytes[c] + (256ull << 20) + slot_bytes[c] - 1) / slot_bytes[c]);
++        std::fprintf(stderr, "fnx: card %d: VRAM short by %zu MiB for the expert cache: %d more of the coldest experts to RAM%s\n", c, short_bytes[c] >> 20, more,
++                     per_card ? " on it" : "");
++        if (per_card) ram_extra_card[c] += more;
++        most = std::max(most, more);
++    }
++    if (!most) return false;
++    if (round >= 8) throw std::runtime_error("fnx: VRAM still short for the expert cache after placing the experts again 8 times");
++    if (!per_card) ram_extra += most;
++    return true;
++}
++
+ namespace {
+ template <typename F>
+ void each_card(std::vector<CardW>& cards, F f) {
+@@ -1700,24 +1766,34 @@ void each_card(std::vector<CardW>& cards, F f) {
+ 
+ void Model::place_experts() {
+     if (trimmed) throw std::runtime_error("fnx: the experts cannot be placed again after the host trim (FNX_EXPERT_HOST_TRIM) released their copies");
+-    choose_residency();
+-    each_card(cards, [&](CardW& c) {
+-        if (c.ec_host_gu.size() != (size_t) NL * NEXP) throw std::runtime_error("fnx: placing experts needs their host copies");
+-        const size_t before = c.bytes;
+-        Up up{c, nullptr, &c.expert_mem};
+-        if (resident.empty()) {   // every expert in VRAM: each layer's host copy is one block
+-            for (int l = 0; l < NL; ++l) {
+-                LayerW& L = c.L[(size_t) l];
+-                L.gu_e.p = up.put<uint8_t>(c.ec_host_gu[(size_t) l * NEXP], (size_t) NEXP * L.gu_e_stride);
+-                L.down_e.p = up.put<uint8_t>(c.ec_host_dn[(size_t) l * NEXP], (size_t) NEXP * L.down_e_stride);
++    for (int round = 1;; ++round) {
++        choose_residency();
++        size_t sb[NCARD] = {}, ss[NCARD] = {};
++        each_card(cards, [&](CardW& c) {
++            if (c.ec_host_gu.size() != (size_t) NL * NEXP) throw std::runtime_error("fnx: placing experts needs their host copies");
++            const int ci = (int) (&c - cards.data());
++            const size_t before = c.bytes;
++            Up up{c, nullptr, &c.expert_mem};
++            if (resident.empty()) {   // every expert in VRAM: each layer's host copy is one block
++                for (int l = 0; l < NL; ++l) {
++                    LayerW& L = c.L[(size_t) l];
++                    L.gu_e.p = up.put<uint8_t>(c.ec_host_gu[(size_t) l * NEXP], (size_t) NEXP * L.gu_e_stride);
++                    L.down_e.p = up.put<uint8_t>(c.ec_host_dn[(size_t) l * NEXP], (size_t) NEXP * L.down_e_stride);
++                }
++            } else {
++                const std::vector<const char*> hgu = c.ec_host_gu, hdn = c.ec_host_dn;
++                up.trim = host_trim;
++                try {
++                    up.expert_cache(resident_of(ci), hgu, hdn, arena ? &score : nullptr);
++                } catch (const ExpertVramShort& e) {
++                    sb[ci] = e.short_bytes, ss[ci] = e.slot_bytes;
++                }
+             }
+-        } else {
+-            const std::vector<const char*> hgu = c.ec_host_gu, hdn = c.ec_host_dn;
+-            up.trim = host_trim;
+-            up.expert_cache(resident, hgu, hdn, arena ? &score : nullptr);
+-        }
+-        c.expert_bytes = c.bytes - before;
+-    });
++            c.expert_bytes = c.bytes - before;
++        });
++        if (!more_to_ram(sb, ss, round)) return;
++        free_experts();
++    }
+ }
+ 
+ // FNX_EXPERT_HOST_TRIM=1, once the engine is up: the host copies of the experts in the pools' pinned tails (ExpertCache::npin:
+diff --git a/engine/src/split/src/model.hpp b/engine/src/split/src/model.hpp
+index bf0a1a97b..48615c58a 100644
+--- a/engine/src/split/src/model.hpp
++++ b/engine/src/split/src/model.hpp
+@@ -279,6 +279,16 @@ struct Model {
+     // FNX_EXPERT_PROFILE (FNX_ROUTE_COUNT's tallies; default data/expert-routes.bin)
+     std::vector<std::vector<char>> resident;
+     int ram_extra = 0;                   // more of the coldest in RAM than FNX_EXPERT_RAM_GIB's (the engine, VRAM short)
++    // FNX_EXPERT_PER_CARD (default 1): a card whose VRAM is short puts more of the coldest experts in RAM on that card alone
++    // (ram_extra_card), so each card keeps as many of its slices in VRAM as it has room for; cards of different sizes no longer
++    // keep only what the smallest holds. 0: every card as many more as the shortest card needs (ram_extra), as before
++    bool per_card = true;
++    int ram_extra_card[NCARD] = {};
++    std::vector<std::vector<char>> resident_card[NCARD];   // a card's own residency when it keeps fewer (empty: resident)
++    const std::vector<std::vector<char>>& resident_of(int c) const { return resident_card[c].empty() ? resident : resident_card[c]; }
++    // cards whose expert cache did not fit (bytes short, a slot's mean size; 0: it fit): that many more of the coldest experts
++    // in RAM (on that card, or on every card without per_card), with a line saying so. false when no card was short
++    bool more_to_ram(const size_t* short_bytes, const size_t* slot_bytes, int round);
+     // the arena (the default; FNX_ARENA=0: none): every expert resident at the start, the largest pool's slots in the
+     // engine's arena and lent to the K/V pool coldest first as it grows (score: the profile's, per byte; higher is hotter)
+     bool arena = false;
+diff --git a/engine/src/split/src/prefill.cu b/engine/src/split/src/prefill.cu
+index 0725e6df1..021d383aa 100644
+--- a/engine/src/split/src/prefill.cu
++++ b/engine/src/split/src/prefill.cu
+@@ -1293,7 +1293,7 @@ size_t Engine::pf_stage_bytes(int c) const {
+     size_t most = 0;
+     for (int l = 0; l < NL; ++l) {
+         size_t n = 0;
+-        for (int e = 0; e < NEXP; ++e) n += m_.resident[(size_t) l][(size_t) e] ? 0 : 1;
++        for (int e = 0; e < NEXP; ++e) n += m_.resident_of(c)[(size_t) l][(size_t) e] ? 0 : 1;
+         most = std::max(most, n * (w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride));
+     }
+     const long long stage_mib = env_int("FNX_PF_STAGE_MIB", 384);
+@@ -1361,8 +1361,11 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
+         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
+         pf_seq_reset(0);
+     }
+-    // a prompt shorter than FNX_PF_STAGE_ROWS reads the experts in RAM in place, a chunk at a time
+-    const bool staging = pf_[0]->stage[0] && (int) tokens.size() >= pf_[0]->stage_rows;
++    // a prompt shorter than FNX_PF_STAGE_ROWS reads the experts in RAM in place, a chunk at a time. With FNX_EXPERT_PER_CARD a card
++    // may keep all its slices in VRAM (no stages) while another stages: a card without stages copies nothing in
++    bool any_stage = false;
++    for (const Pf* p : pf_) any_stage = any_stage || p->stage[0];
++    const bool staging = any_stage && (int) tokens.size() >= pf_[0]->stage_rows;
+     int K = PF_PASS;
+     for (const Pf* p : pf_) K = std::min(K, p->pass);
+     if (pass_rows_ > 0) K = std::max(1, std::min(K, pass_rows_ / pf_c_));
+-- 
+2.53.0
+

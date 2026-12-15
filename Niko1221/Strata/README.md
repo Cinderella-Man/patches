@@ -17,6 +17,12 @@ computes a share of every layer, so all of them work on every token), faster and
   8K-32K prompts 3-4 % faster (all of these: the same tokens), and the prompt attention's partials cross the cards in fp16
   (+3.4-3.9 %, one more fp16 rounding). 0018 also adds `FNX_PF_TRACE`, a per-pass trace of the prompt's exchanges, and 0022
   `FNX_ROUND_DETAIL`.
+- **Two cards of different sizes** (0024, 0025): each card gets a share of every layer by its memory
+  (`FNX_FF_SPLIT=mem`) and keeps as many experts in VRAM as it has room for, instead of only what the smallest card
+  holds. An RTX 3090 + RTX 3060 with GSQ-RCO IQ3_S (47 GiB of experts, most of them in RAM): 8K prompts 1.8x faster (714
+  to 1,287 tokens/s) and decode rounds 31 % shorter (44 % at `FNX_FF_SPLIT=14,6`), the same tokens; a model far bigger
+  than the cards no longer stops at the start with `expert cache: slots: out of memory`. On that pair Strata's own engine
+  on the RTX 3090 alone was still faster through Strata's app (see Measured), so try your pair both ways.
 - **Models bigger than your RAM's share for experts run at all** (0014, opt-in): Swift-1.5 Q4_K_M (75 GiB of experts)
   went from 2 to 244 / 1,362 / 2,361 prompt tokens/s at 1K / 8K / 32K on three RTX 3090s and 121 GiB of RAM.
 - **A model too big for your RAM no longer freezes the machine** (0011, 0012): the engine keeps a page-locked copy of
@@ -28,7 +34,8 @@ computes a share of every layer, so all of them work on every token), faster and
 - **Generation about 7 % faster** when your driver lets the cards write into each other's memory (CUDA P2P): 0003 pushes
   the decode sums straight into the other cards (the same answers, token for token).
 
-**For:** [Strata](https://github.com/Niko1221/Strata) on Linux with two or more identical NVIDIA cards (one architecture),
+**For:** [Strata](https://github.com/Niko1221/Strata) on Linux with two or more NVIDIA cards of one architecture (identical
+ones, or with 0024 and 0025 cards of different memory sizes),
 running Qwen3.8-Flash-Next with the all-cards split engine (`strata-split-N`), the whole model in the cards' memory or
 nearly so.
 
@@ -40,8 +47,10 @@ nearly so.
 - 0003: a driver that allows CUDA P2P between your cards (NVLink, workstation cards, or a P2P-enabled driver for
   GeForce cards such as [this guide's](https://github.com/Cinderella-Man/how-to-enable-p2p-on-nvidia-gpus)). Without
   it the engine says so in one line and keeps its usual exchange; nothing breaks.
+- 0024's uneven splits: a build with `FF_MAX` (448 for two cards, see below); without it the even split is the only one.
 
-**Tested on:** Strata `v0.2.30` ([BASE](BASE)), its newest release on 2026-12-12, on three RTX 3090s.
+**Tested on:** Strata `v0.2.30` ([BASE](BASE)), its newest release on 2026-12-12, on three RTX 3090s; 0024 and 0025 on an
+RTX 3090 + RTX 3060 (Intel Core i9-10900KF, PCIe 3.0 x8 each) only.
 
 | Patch | What it does for you | Status |
 |---|---|---|
@@ -68,6 +77,8 @@ nearly so.
 | `0021-split-the-i-quant-decode-dots-sign-step-...` | the i-quant decode dots put the grid values' signs on in 5 integer instructions instead of the emulated `__vcmpne4` / `__vsub4` (the same integers: every grid byte is non-zero), and windows of 2+ rows run a gate\|up kernel taking two weight rows a warp: the kernel +14-33 % at 4-8 rows on an RTX 3090, decode +1.8-2.2 % on GSQ-RCO IQ3_S and +0.3-1.3 % on UD-IQ3_XXS, the same bits (`FNX_GU_TWO=0` for the one-row kernel) | new |
 | `0022-split-sfnx-FNX_ROUND_DETAIL-1-...` | `FNX_ROUND_DETAIL=1`: the server logs per request where a decode round went (verify window, drafter, commit, the session's own) | new, opt-in |
 | `0023-split-the-decode-attention-merge-with-plain-...` | the decode attention merge sends plain fp32 values and one flag per block instead of tagged 8-byte words: half the bytes, the same bits; decode +0.5-1.5 % with one card on PCIe 4.0 x4 (`FNX_ATT_FLAG=0` for the tagged words) | new |
+| `0024-split-FNX_FF_SPLIT-mem-shares-the-FF-width-...` | `FNX_FF_SPLIT=mem`: the cards' FF slices in proportion to their memory (13,7 for 24 + 12 GB); a build with `FF_MAX=448` lets one of two cards take more than half (the kernels' buffers were sized for the even slice) | new, opt-in |
+| `0025-split-each-card-keeps-as-many-experts-in-VRAM-...` | each card keeps as many experts in VRAM as it has room for, so a bigger card no longer keeps only what the smallest holds (`FNX_EXPERT_PER_CARD=0`: one set for all cards, as before); an expert cache too big for a card puts more of the coldest experts in RAM instead of stopping the start | new |
 
 ## Measured
 
@@ -126,6 +137,24 @@ What each part adds, UD-IQ3_XXS, prompt tokens per second at 8K / 32K and genera
 | the same without the peer push (0003, `FNX_PEER=0`) | 3,542 / 3,563 | 183 (-6.5 %) |
 | plus every expert in the cards' memory (`FNX_EXPERT_RAM_GIB=0`) | 3,600 / 3,621; 1K prompts 2,245 instead of 1,663 | 201 |
 
+**Two cards of different sizes** (0024, 0025): an RTX 3090 + RTX 3060 (24 + 12 GB, PCIe 3.0 x8 each), Intel Core
+i9-10900KF (no P2P between its slots), 123 GiB of RAM, GSQ-RCO IQ3_S (82 GB, 47 GiB of routed experts), DFlash2, 8K
+real-text prompts, NVIDIA's NCCL 2.32.7 (`FNX_PF_NCCL=1`, through system RAM on this CPU), `FNX_EXPERT_RAM_GIB` unset with
+0025. Prompt tokens/s, then decode ms a round (shorter is faster):
+
+| Split | Before 0025 (one set of experts for both cards) | With 0025 |
+|---|---|---|
+| even (as released) | 714, 103.5 ms | 732, 103.6 ms |
+| `FNX_FF_SPLIT=mem` (13,7) | 541, 94.8 ms | 1,287, 71.0 ms |
+| `FNX_FF_SPLIT=12,8` | - | 1,388, 73.2 ms |
+| `FNX_FF_SPLIT=14,6` | 583, 74.7 ms | 1,029, 57.5 ms |
+
+12,8 reads prompts fastest, 14,6 (about the two cards' memory bandwidth, 936 : 360 GB/s) decodes fastest, `mem` sits
+between; at each split the tokens are the same with and without 0025. The VRAMShare NCCL fork was 6-8 % slower than
+NVIDIA's NCCL here: the links stream experts during every prompt pass. Through Strata's own app the same engine read
+these prompts at 818-1,012 tokens/s and generated 36-65; Strata's own engine on the RTX 3090 alone, the RTX 3060 idle, read
+them at 1,407-1,424 and generated 63-92, faster on this pair.
+
 What did not help on these cards: two cards instead of three (UD-Q2_0: prompts 7-17 % and generation 11-16 % slower),
 Strata's MTP draft layer instead of DFlash2 (prompts 35 % slower), `--spec 4` / `--spec 8`, `--lookup 0`, larger
 prompt chunks. **The split engine needs RAM for every expert**: with its expert cache (the default) it keeps a
@@ -140,12 +169,14 @@ a second) unless `FNX_EXPERT_HOST_TRIM=1` (0014) gives most expert copies back o
 ```bash
 git clone https://github.com/Niko1221/Strata && cd Strata && git switch -c patched v0.2.30
 /path/to/patches/Niko1221/Strata/apply.sh
-SRC=$PWD B=$PWD/build-split CUDA=/usr/local/cuda ARCH=86 CARDS="2 3" PEER=1 tools/packaging/build_split_cuda.sh
+SRC=$PWD B=$PWD/build-split CUDA=/usr/local/cuda ARCH=86 CARDS="2 3" PEER=1 bash tools/packaging/build_split_cuda.sh
 ```
 
 `ARCH` is your cards' compute capability (86 for RTX 30, 89 for RTX 40, 120 for RTX 50), `CARDS` the card counts to
 build, `PEER=1` the peer push (leave it out without a P2P driver). The script prints the engine's path:
-`build-split/src/split/strata-split-3` for three cards.
+`build-split/src/split/strata-split-3` for three cards. Start it with `bash`: the tag keeps it without the executable
+bit ("Permission denied" otherwise). For cards of different memory sizes add `FF_MAX=448` (two cards): the widest FF
+slice one card may take, so that `FNX_FF_SPLIT` can give the bigger card more than half.
 
 ## Run
 
@@ -157,7 +188,8 @@ For other cards give Strata's server a run config that names the engine, as Stra
 | Setting | What it does |
 |---|---|
 | `FNX_PF_NCCL=1` | the prompt sums through NCCL (0001); put the folder of `libnccl.so.2` in the config's `"lib_dirs"` |
-| `FNX_EXPERT_RAM_GIB=0` | every expert in the cards' memory when the model fits: short prompts read up to a third faster; very long prompts (255K) about 7 % slower. Leave it out for a model that does not fit: the engine keeps the coldest experts in RAM by itself |
+| `FNX_EXPERT_RAM_GIB=0` | every expert in the cards' memory when the model fits: short prompts read up to a third faster; very long prompts (255K) about 7 % slower. Leave it out for a model that does not fit: each card keeps the coldest experts in RAM by itself, as many as it lacks room for (0025) |
+| `FNX_FF_SPLIT=mem` | cards of different memory sizes (0024, a build with `FF_MAX`): each card's share of every layer by its memory. `12,8` or `14,6` (32-value blocks in CUDA's card order; Strata's server orders the cards as nvidia-smi does) favour prompts or generation |
 | `CUDA_DEVICE_ORDER=PCI_BUS_ID` and a card order with the card on the slowest slot last | a card behind the chipset (PCIe x4) slows the others least as the last card |
 
 The engine's own log says which exchange it runs: `fnx: The prompt sums use NCCL (libnccl.so.2).` and

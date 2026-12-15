@@ -1,0 +1,188 @@
+From 2385b5f014c0684bbf4bf0bffb00c9c5192f9ce7 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 15:00:50 +0100
+Subject: [PATCH 24/25] split: FNX_FF_SPLIT=mem shares the FF width by card
+ memory, and a build option for wider slices (FF_MAX)
+
+On two cards the even split was the only one a build allowed: the kernels' per-card buffers are sized for FF_CARD_MAX, the even
+slice (320 of 640), so 0019's FNX_FF_SPLIT could not give one card more. FNX_FF_CARD_MAX (CMake STRATA_SPLIT_FF_CARD_MAX,
+build_split_cuda.sh FF_MAX=<values>) widens that limit: whole 32-value blocks, at least the even slice, leaving every other card
+a block (moe.cuh's DN_MAXB and dense.cuh's SH_MAXF grow with it, by a few KiB). FNX_FF_SPLIT=mem gives the cards blocks in
+proportion to their memory (largest remainders, each card one block or more, none past the limit): 13,7 for 24 + 12 GB. The
+"wider than" error names the build option.
+
+Alone this helps decode only. RTX 3090 + RTX 3060 (PCIe 3.0 x8 each), Qwen3.8-Flash-Next GSQ-RCO IQ3_S (47 GiB of routed experts,
+most of them in RAM), 8K real-text prompts, FNX_PF_NCCL=1 with NVIDIA's NCCL 2.32.7, each split at the lowest FNX_EXPERT_RAM_GIB
+it starts with: decode rounds 103.5 ms even, 94.8 at 13,7, 74.7 at 14,6; prompts 714, 541 and 583 tokens/s. Every card keeps the
+same experts in VRAM, so the card with the wider slice streams more of each expert in RAM over its link in every prompt pass.
+The next patch lets each card keep its own.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/split/CMakeLists.txt     |  7 +++++
+ engine/src/split/src/model.cpp      | 45 ++++++++++++++++++++++++++---
+ engine/src/split/src/model.hpp      | 15 ++++++++--
+ tools/packaging/build_split_cuda.sh |  6 ++--
+ 4 files changed, 65 insertions(+), 8 deletions(-)
+
+diff --git a/engine/src/split/CMakeLists.txt b/engine/src/split/CMakeLists.txt
+index 8ad6b1fef..a5805f48d 100644
+--- a/engine/src/split/CMakeLists.txt
++++ b/engine/src/split/CMakeLists.txt
+@@ -19,6 +19,7 @@
+ set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts strata-split is built for (2, 3, 4)")
+ set(STRATA_SPLIT_ARCH "" CACHE STRING "compute capability strata-split is built for (e.g. 86)")
+ set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path job: 64 (default) or 128")
++set(STRATA_SPLIT_FF_CARD_MAX "" CACHE STRING "the widest FF slice one card may take, a multiple of 32 (empty: the even split's); wider lets FNX_FF_SPLIT give a card with more memory more of every layer")
+ option(STRATA_SPLIT_CUDA_PEER "strata-split on NVIDIA: the probed peer push for decode (src/hip/peer_cuda.h); OFF: no peer symbol" OFF)
+ 
+ set(_fnx_hip OFF)
+@@ -130,6 +131,9 @@ foreach(_n ${STRATA_SPLIT_CARDS})
+     target_include_directories(${_t} PRIVATE ${_sp}/src/hip ${_sp}/src ${_sp}/tools ${_sp_quant})
+     target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_HIP=1
+                                FNX_DIR="${_sp}")
++    if(STRATA_SPLIT_FF_CARD_MAX)
++      target_compile_definitions(${_t} PRIVATE FNX_FF_CARD_MAX=${STRATA_SPLIT_FF_CARD_MAX})
++    endif()
+     target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_sp}/src/hip/fnx_hip.h>")
+     target_link_libraries(${_t} PRIVATE strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS})
+     set_target_properties(${_t} PROPERTIES CXX_STANDARD 17 HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${_fnx_hip_archs}")
+@@ -147,6 +151,9 @@ foreach(_n ${STRATA_SPLIT_CARDS})
+   if(STRATA_SPLIT_CUDA_PEER)
+     target_compile_definitions(${_t} PRIVATE FNX_CUDA_PEER=1)
+   endif()
++  if(STRATA_SPLIT_FF_CARD_MAX)
++    target_compile_definitions(${_t} PRIVATE FNX_FF_CARD_MAX=${STRATA_SPLIT_FF_CARD_MAX})
++  endif()
+   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+                         CXX_STANDARD 17)
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index 0609eb7f9..d9695feef 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -1468,9 +1468,45 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+     }
+     // FNX_FF_SPLIT=a,b,c: the cards' FF slices in 32-value blocks, card order (CUDA devices), instead of the even split (three cards: 7,7,6). The
+     // routed and shared experts' work of a card follows its slice: a card that also drafts (card 0) or sits behind the chipset (a narrower link)
+-    // can take less. A slice may be up to 256 wide: the kernels' buffers take that (moe.cuh's DN_MAXB 8 blocks, SH_MAXF 256)
++    // can take less. A slice may be up to 256 wide, or FF_CARD_MAX in a build with FNX_FF_CARD_MAX: the kernels' buffers take that (moe.cuh's
++    // DN_MAXB, SH_MAXF).
++    // FNX_FF_SPLIT=mem: the blocks in proportion to each card's memory (largest remainders, each card 1 block or more, none past the limit). The
++    // even split gives every card the same share of every expert, so the smallest card decides how many experts stay in VRAM and a bigger card
++    // keeps memory it cannot use; by memory, each card's slice of an expert is as big as its room allows. Measured on an RTX 3090 + RTX 3060
++    // (24 + 12 GB) with Qwen3.8-Flash-Next IQ3_S, which does not fit either way: see the patch's message.
+     constexpr int ff_max = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
+-    if (const char* fs = std::getenv("FNX_FF_SPLIT"); fs && *fs) {
++    std::string ff_split_mem;   // FNX_FF_SPLIT=mem worked out as block counts
++    if (const char* fs = std::getenv("FNX_FF_SPLIT"); fs && std::strcmp(fs, "mem") == 0) {
++        const int blocks = FF / 32, cap = ff_max / 32;
++        double mem[NCARD], sum = 0;
++        for (int c = 0; c < NCARD; ++c) {
++            cudaDeviceProp pr{};
++            if (cudaGetDeviceProperties(&pr, c) != cudaSuccess) throw std::runtime_error("FNX_FF_SPLIT=mem: cannot read card " + std::to_string(c) + "'s memory");
++            sum += mem[c] = (double) pr.totalGlobalMem;
++        }
++        int nb[NCARD], given = 0;
++        double rest[NCARD];
++        for (int c = 0; c < NCARD; ++c) {
++            const double want = blocks * mem[c] / sum;
++            nb[c] = std::max(1, std::min(cap, (int) want));
++            rest[c] = want - nb[c];
++            given += nb[c];
++        }
++        while (given != blocks) {   // hand out (or take back) one block at a time by the largest (smallest) remainder, within [1, cap]
++            int best = -1;
++            for (int c = 0; c < NCARD; ++c) {
++                if (given < blocks ? nb[c] >= cap : nb[c] <= 1) continue;
++                if (best < 0 || (given < blocks ? rest[c] > rest[best] : rest[c] < rest[best])) best = c;
++            }
++            if (best < 0) throw std::runtime_error("FNX_FF_SPLIT=mem: " + std::to_string(NCARD) + " cards cannot share " + std::to_string(blocks) +
++                                                   " blocks with at most " + std::to_string(cap) + " a card (build with a wider FNX_FF_CARD_MAX)");
++            const int d = given < blocks ? 1 : -1;
++            nb[best] += d, rest[best] -= d, given += d;
++        }
++        for (int c = 0; c < NCARD; ++c) ff_split_mem += (c ? "," : "") + std::to_string(nb[c]);
++    }
++    if (const char* fs0 = std::getenv("FNX_FF_SPLIT"); fs0 && *fs0) {
++        const char* fs = ff_split_mem.empty() ? fs0 : ff_split_mem.c_str();
+         int at = 0, c = 0;
+         for (const char* q = fs; c < NCARD; ++c) {
+             char* end = nullptr;
+@@ -1480,7 +1516,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+             ffparts[c][1] = at += (int) nb * 32;
+             q = *end == ',' ? end + 1 : end;
+         }
+-        std::fprintf(stderr, "fnx: FF slices (FNX_FF_SPLIT=%s):", fs);
++        std::fprintf(stderr, "fnx: FF slices (FNX_FF_SPLIT=%s%s%s):", fs0, ff_split_mem.empty() ? "" : ": ", ff_split_mem.c_str());
+         for (c = 0; c < NCARD; ++c) std::fprintf(stderr, " card %d [%d, %d)", c, ffparts[c][0], ffparts[c][1]);
+         std::fprintf(stderr, "\n");
+     }
+@@ -1490,7 +1526,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+                                   std::to_string(ffparts[c][1]) + ")";
+         if (ffparts[c][0] % 32 || ffparts[c][1] % 32) throw std::runtime_error("fnx: " + slice + " is not whole 32-value blocks");
+         if (ffparts[c][1] - ffparts[c][0] > ff_max)
+-            throw std::runtime_error("fnx: " + slice + " is wider than " + std::to_string(ff_max));
++            throw std::runtime_error("fnx: " + slice + " is wider than " + std::to_string(ff_max) + " (the build's limit: a wider one with "
++                                     "build_split_cuda.sh FF_MAX=<values>)");
+         if (ffparts[c][0] != (c ? ffparts[c - 1][1] : 0)) throw std::runtime_error("fnx: " + slice + " does not start where the last ended");
+     }
+     if (ffparts[NCARD - 1][1] != FF) throw std::runtime_error("fnx: the cards' FF slices do not cover the FF width");
+diff --git a/engine/src/split/src/model.hpp b/engine/src/split/src/model.hpp
+index 0fc1e0afc..bf0a1a97b 100644
+--- a/engine/src/split/src/model.hpp
++++ b/engine/src/split/src/model.hpp
+@@ -61,8 +61,19 @@ namespace fnx {
+ static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
+ // the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
+ // evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
+-// buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
+-constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
++// buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight.
++// FNX_FF_CARD_MAX (the build's STRATA_SPLIT_FF_CARD_MAX, build_split_cuda.sh FF_MAX=): a wider limit, so that FNX_FF_SPLIT
++// can give one card more of the FF width than the even split (cards of different memory sizes: FNX_FF_SPLIT=mem). On two
++// cards the even split is also the widest a card may take without it, so no other split fits there. The kernels' shared
++// buffers grow with it (moe.cuh's DN_MAXB, dense.cuh's SH_MAXF), by a few KiB.
++constexpr int FF_CARD_EVEN = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
++#ifdef FNX_FF_CARD_MAX
++constexpr int FF_CARD_MAX = FNX_FF_CARD_MAX;
++static_assert(FF_CARD_MAX % 32 == 0 && FF_CARD_MAX >= FF_CARD_EVEN && FF_CARD_MAX <= FF - 32 * (NCARD - 1),
++              "FNX_FF_CARD_MAX: whole 32-value blocks, at least the even split's slice, leaving every other card one block");
++#else
++constexpr int FF_CARD_MAX = FF_CARD_EVEN;
++#endif
+ // the shared expert's FF slice on a card, at most, for its fused path inside the routed launches (dense.cuh)
+ constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
+ static_assert(NQH % NCARD == 0, "the attention's query heads split evenly over the cards");
+diff --git a/tools/packaging/build_split_cuda.sh b/tools/packaging/build_split_cuda.sh
+index aa6f9f8dd..bb7c1eb44 100644
+--- a/tools/packaging/build_split_cuda.sh
++++ b/tools/packaging/build_split_cuda.sh
+@@ -3,7 +3,7 @@
+ # so package_engine.py can ship it with `--include 'strata-split-*'` beside `strata`.  One executable per card count and one architecture
+ # (the engine refuses a card of any other architecture).  RUNPATH $ORIGIN: it finds cudart/cublas beside itself.
+ #
+-#   SRC=<checkout> B=<build dir> CUDA=/usr/local/cuda-13.1 [ARCH=86] [CARDS="2"] [JOBS=8] [PEER=1]  tools/packaging/build_split_cuda.sh
++#   SRC=<checkout> B=<build dir> CUDA=/usr/local/cuda-13.1 [ARCH=86] [CARDS="2"] [JOBS=8] [PEER=1] [FF_MAX=416]  tools/packaging/build_split_cuda.sh
+ #
+ # ARCH is one compute capability; 86 is the one that has been run (2 RTX A6000). CARDS lists the counts to build; 3 and 4 build but have
+ # not been run with the host exchange, and the launcher keeps them off unless a tester allows them (terminal/strata_control/split_engine.py).
+@@ -20,12 +20,14 @@ ARCH=${ARCH:-86}
+ CARDS=${CARDS:-2}
+ JOBS=${JOBS:-8}
+ PEER=${PEER:-0}
++# FF_MAX=<values>: the widest FF slice one card may take (STRATA_SPLIT_FF_CARD_MAX), for FNX_FF_SPLIT on cards of different sizes
++FF_MAX=${FF_MAX:-}
+ cuda_peer=OFF; [ "$PEER" != 1 ] || cuda_peer=ON
+ export PATH=$CUDA/bin:$PATH
+ rm -f "$B/CMakeCache.txt"
+ cmake -G Ninja -S "$SRC/engine" -B "$B" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_BUILD_SPLIT=ON \
+   "-DSTRATA_SPLIT_CARDS=${CARDS// /;}" -DSTRATA_SPLIT_ARCH="$ARCH" "-DCMAKE_CUDA_ARCHITECTURES=$ARCH" -DCMAKE_CUDA_COMPILER="$CUDA/bin/nvcc" \
+-  -DCUDAToolkit_ROOT="$CUDA" -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_SPLIT_CUDA_PEER=$cuda_peer -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
++  -DCUDAToolkit_ROOT="$CUDA" -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_SPLIT_CUDA_PEER=$cuda_peer -DSTRATA_SPLIT_FF_CARD_MAX="$FF_MAX" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+   -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN'
+ out=""
+ for n in $CARDS; do
+-- 
+2.53.0
+
