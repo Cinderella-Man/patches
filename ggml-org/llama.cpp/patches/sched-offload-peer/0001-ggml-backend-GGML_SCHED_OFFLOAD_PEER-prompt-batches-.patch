@@ -338,7 +338,7 @@ index b7f9a2887..9420d4d27 100644
              }
          }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 08c776f1b..16a108dfa 100644
+index 9ce2cd8f3..63dd1df8b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -3588,7 +3588,13 @@ llm_graph_cb llama_context::graph_get_cb() const {
