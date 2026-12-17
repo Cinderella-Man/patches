@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 22:41:01 +0100
-Subject: [PATCH 6/7] cuda: q8 all-reduce: the owner pattern in one packed
+Subject: [PATCH 6/8] cuda: q8 all-reduce: the owner pattern in one packed
  kernel, as the default (GGML_CUDA_AR_Q8_MODE)
 
 The NCCL fork's compressed all-reduce design: each device owns one contiguous

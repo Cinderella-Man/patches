@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 21:54:32 +0100
-Subject: [PATCH 2/7] cuda: q8 all-reduce in a ring (GGML_CUDA_AR_Q8_RING, on
+Subject: [PATCH 2/8] cuda: q8 all-reduce in a ring (GGML_CUDA_AR_Q8_RING, on
  by default; experiment)
 
 The owner pattern sends every card's parts in all directions at once; on an X570

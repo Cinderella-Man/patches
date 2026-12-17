@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 02:02:28 +0100
-Subject: [PATCH 7/7] cuda: q8 all-reduce, owner kernel: the rotation (default
+Subject: [PATCH 7/8] cuda: q8 all-reduce, owner kernel: the rotation (default
  on) and one stretch per block
 
 As the NCCL fork's compressed all-reduce: each lane's 32 values get fixed signs and

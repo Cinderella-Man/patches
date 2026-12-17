@@ -38,6 +38,7 @@ GGML_CUDA_ALLREDUCE=q8 build/bin/llama-server -m model.gguf -ngl 99 -sm tensor -
 ## Limits
 
 - Experimental: tested on one machine, three RTX 3090s, one model.
+- GTX 10 cards and the Tesla P100: it builds for them (since 2026-12-17), but I haven't run it on two of them.
 - Needs CUDA P2P between every pair, and all cards in one process.
 - Sums whose size is not a multiple of 1,024 values go through NCCL.
 

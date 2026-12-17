@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:33:57 +0100
+Subject: [PATCH 8/8] cuda: q8 all-reduce builds for Pascal
+
+The flags' acquire loads and release stores were inline PTX that needs
+sm_70: ptxas stopped every CUDA build that includes sm_60 or sm_61 (Tesla
+P100, GTX 10 cards) with "Feature '.release' requires .target sm_70 or
+higher". Below Volta the flags are now volatile accesses with
+__threadfence_system() after the load and before the store, the order
+those cards have; Volta and newer keep the instructions they had. HIP and
+MUSA builds compile this file too, with __CUDA_ARCH__ set to a stand-in of
+1300, so they would have got the PTX as well: they take the fenced path
+(not compiled for HIP or MUSA here).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/allreduce-q8.cu | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/allreduce-q8.cu b/ggml/src/ggml-cuda/allreduce-q8.cu
+index c590e04bb..199697f37 100644
+--- a/ggml/src/ggml-cuda/allreduce-q8.cu
++++ b/ggml/src/ggml-cuda/allreduce-q8.cu
+@@ -52,13 +52,30 @@ struct ggml_cuda_ar_q8 {
+     q8_ring_peers        r = {};
+ };
+ 
++// The flags' loads and stores. NVIDIA's acquire / release instructions exist from Volta (sm_70) on. Before it (Pascal,
++// Maxwell), and in HIP and MUSA builds of this file (whose __CUDA_ARCH__ is a stand-in), a volatile access with a
++// system-wide fence after the load and before the store gives the same order.
++#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA)
++#define Q8_FLAGS_FENCED 1
++#endif
+ static __device__ __forceinline__ unsigned q8_ld_acquire(const unsigned * p) {
++#ifdef Q8_FLAGS_FENCED
++    const unsigned v = *(const volatile unsigned *) p;
++    __threadfence_system();
++    return v;
++#else
+     unsigned v;
+     asm volatile("ld.acquire.sys.global.u32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
+     return v;
++#endif
+ }
+ static __device__ __forceinline__ void q8_st_release(unsigned * p, unsigned v) {
++#ifdef Q8_FLAGS_FENCED
++    __threadfence_system();
++    *(volatile unsigned *) p = v;
++#else
+     asm volatile("st.release.sys.global.u32 [%0], %1;\n" ::"l"(p), "r"(v) : "memory");
++#endif
+ }
+ static __device__ __forceinline__ int64_t q8_own_begin(int d, int64_t nu, int n) {
+     return (int64_t) d * nu / n;

@@ -130,6 +130,22 @@ jobs:
             -DGGML_CUDA_CCCL_VERSION=v3.4.3
           cmake --build build
 
+      # The CUDA files the patches change, also for the oldest cards CUDA 12 builds for (Tesla P100, GTX 10), where an
+      # instruction of newer cards stops ptxas and the build (86-real alone does not show it).
+      - name: The patched CUDA files for Pascal
+        run: |
+          cd llama.cpp
+          cmake -S . -B build-pascal -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            "-DCMAKE_CUDA_ARCHITECTURES=60-real;61-real" \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3
+          objs=$(git diff --name-only ${{ needs.apply.outputs.llama }} HEAD -- 'ggml/src/ggml-cuda/*.cu' |
+            sed 's|^ggml/src/ggml-cuda/|ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/|; s|$|.o|')
+          echo "$objs"
+          [ -z "$objs" ] || ninja -C build-pascal $objs
+
   report:
     needs: [apply, vulkan, cuda]
     if: always() && github.event_name == 'schedule'
