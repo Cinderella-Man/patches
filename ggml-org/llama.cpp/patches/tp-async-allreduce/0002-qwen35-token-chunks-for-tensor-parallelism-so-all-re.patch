@@ -47,13 +47,13 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 79 insertions(+), 4 deletions(-)
 
 diff --git a/src/models/models.h b/src/models/models.h
-index 5f847b120..8afb55a6d 100644
+index 5136469dc..f7f14d5cb 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -2999,12 +2999,14 @@ struct llama_model_qwen35 : public llama_model_base {
-         llm_graph_input_attn_kv * inp_attn,
+@@ -3006,12 +3006,14 @@ struct llama_model_qwen35 : public llama_model_base {
                      ggml_tensor * cur,
                      ggml_tensor * inp_pos,
+                     ggml_tensor * inp_out_ids,
 -                            int   il);
 +                            int   il,
 +                           bool   out_proj = true); // false: return the output projection's input (LLAMA_TP_CHUNKS)
@@ -68,7 +68,7 @@ index 5f847b120..8afb55a6d 100644
          ggml_tensor * build_layer_ffn(
                      ggml_tensor * cur,
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index c01e9fca1..00ab1734e 100644
+index 2746b4310..5d3fc03ec 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
 @@ -170,6 +170,29 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
@@ -108,7 +108,7 @@ index c01e9fca1..00ab1734e 100644
 +        if (n_chunks > 1 && il < n_layer - 1) {
 +            const bool recr = hparams.is_recr(il);
 +            ggml_tensor * core = recr ? build_layer_attn_linear(inp->get_recr(), cur, il, /*out_proj =*/ false)
-+                                      : build_layer_attn(inp->get_attn(), cur, inp_pos, il, /*out_proj =*/ false);
++                                      : build_layer_attn(inp->get_attn(), cur, inp_pos, nullptr, il, /*out_proj =*/ false);
 +            ggml_tensor * wo   = recr ? model.layers[il].ssm_out   : model.layers[il].wo;
 +            GGML_ASSERT(ggml_is_contiguous(core) && core->ne[1] == n_tokens && core->ne[2] == 1 && core->ne[3] == 1);
 +            GGML_ASSERT(ggml_is_contiguous(inpSA) && inpSA->ne[1] == n_tokens);
@@ -147,20 +147,20 @@ index c01e9fca1..00ab1734e 100644
 +            continue;
 +        }
 +
+         const bool crop_last = il == n_layer - 1 && crop_before_nextn(inp_out_ids);
+ 
          // Determine layer type and build appropriate attention mechanism
-         if (hparams.is_recr(il)) {
-             // Linear attention layer (gated delta net)
-@@ -298,7 +363,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
-         llm_graph_input_attn_kv * inp,
+@@ -303,7 +368,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
          ggml_tensor *             cur,
          ggml_tensor *             inp_pos,
+         ggml_tensor *             inp_out_ids,
 -        int                       il) {
 +        int                       il,
 +        bool                      out_proj) {
      const int64_t n_embd_head = hparams.n_embd_head_v();
      GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
  
-@@ -358,6 +424,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+@@ -368,6 +434,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
  
      cur = ggml_mul(ctx0, cur, gate_sigmoid);
      cb(cur, "attn_gated", il);
@@ -170,7 +170,7 @@ index c01e9fca1..00ab1734e 100644
  
      cur = build_lora_mm(model.layers[il].wo, cur);
      cb(cur, "attn_output", il);
-@@ -368,7 +437,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+@@ -378,7 +447,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
  ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
          llm_graph_input_rs * inp,
          ggml_tensor *        cur,
@@ -180,7 +180,7 @@ index c01e9fca1..00ab1734e 100644
      const auto * mctx_cur = inp->mctx;
  
      const int64_t d_inner      = hparams.ssm_d_inner;
-@@ -494,6 +564,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+@@ -504,6 +574,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
      // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
      ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
      cb(final_output, "final_output", il);

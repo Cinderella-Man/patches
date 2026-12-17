@@ -374,7 +374,7 @@ index 000000000..e25b1188e
 +// streams[i]: device i's stream. Enqueues only; returns false if the call cannot be taken (size, allocation).
 +bool ggml_cuda_ar_q8_allreduce(ggml_cuda_ar_q8 * ar, float ** data, int64_t ne, cudaStream_t * streams);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 1ba6185a4..bcc659d78 100644
+index 102d7e7fc..b7f9a2887 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -3,6 +3,7 @@
@@ -382,10 +382,10 @@ index 1ba6185a4..bcc659d78 100644
  
  #include "ggml-cuda/allreduce.cuh"
 +#include "ggml-cuda/allreduce-q8.cuh"
- #include "ggml-cuda/common.cuh"
- #include "ggml-cuda/graph.cuh"
- #include "ggml-cuda/acc.cuh"
-@@ -1389,6 +1390,11 @@ struct ggml_backend_cuda_comm_context {
+ #include "ggml-cuda/common-arch.cuh"
+ #include "ggml-cuda/common-context.cuh"
+ #include "ggml-cuda/common-launch.cuh"
+@@ -1507,6 +1508,11 @@ struct ggml_backend_cuda_comm_context {
      // GGML_CUDA_ALLREDUCE=split: tensors below this size go through ar_pipeline, the rest through NCCL.
      size_t                      split_bytes = 0;
  
@@ -397,7 +397,7 @@ index 1ba6185a4..bcc659d78 100644
      // Asynchronous all-reduce (used by the meta backend with GGML_META_ASYNC_AR=1): allreduce_tensor_async() runs a
      // tensor of the NCCL lane on a per-device communication stream, after the work enqueued so far on the compute
      // stream, and records event `slot`; wait(slot) makes the compute streams wait for it.
-@@ -1435,6 +1441,7 @@ struct ggml_backend_cuda_comm_context {
+@@ -1553,6 +1559,7 @@ struct ggml_backend_cuda_comm_context {
          }
  #endif // GGML_USE_NCCL
          ggml_cuda_ar_pipeline_free(ar_pipeline);
@@ -405,7 +405,7 @@ index 1ba6185a4..bcc659d78 100644
      }
  };
  
-@@ -1622,6 +1629,38 @@ static bool ggml_backend_cuda_comm_try_allreduce_split(
+@@ -1740,6 +1747,38 @@ static bool ggml_backend_cuda_comm_try_allreduce_split(
  }
  #endif // GGML_USE_NCCL
  
@@ -444,7 +444,7 @@ index 1ba6185a4..bcc659d78 100644
  static bool ggml_backend_cuda_comm_try_allreduce_butterfly(
          ggml_backend_cuda_comm_context *, struct ggml_tensor **) {
      return false;
-@@ -1818,6 +1857,29 @@ static void ggml_backend_cuda_comm_init_split(ggml_backend_cuda_comm_context * r
+@@ -1936,6 +1975,29 @@ static void ggml_backend_cuda_comm_init_split(ggml_backend_cuda_comm_context * r
  #endif // GGML_USE_NCCL
  }
  
@@ -474,7 +474,7 @@ index 1ba6185a4..bcc659d78 100644
  // Top-level init.  Picks one of the init paths based on
  // GGML_CUDA_ALLREDUCE (or the platform default) and lets the chain handle
  // any fallback.  Unrecognised env values warn and fall through to the
-@@ -1852,6 +1914,8 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
+@@ -1970,6 +2032,8 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
              ggml_backend_cuda_comm_init_internal(ret);
          } else if (env_str == "split") {
              ggml_backend_cuda_comm_init_split(ret);

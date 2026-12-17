@@ -47,7 +47,7 @@ index b7687247f..770466964 100644
          }
      }
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index 00ab1734e..4817ea2a5 100644
+index 5d3fc03ec..dd3e8cb8c 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
 @@ -171,11 +171,12 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :

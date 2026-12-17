@@ -37,10 +37,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 17 insertions(+), 5 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 2f5df3be4..8b3989a57 100644
+index 703ce5299..bdc7e170f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1416,6 +1416,17 @@ struct ggml_backend_cuda_comm_context {
+@@ -1534,6 +1534,17 @@ struct ggml_backend_cuda_comm_context {
  };
  
  #ifdef GGML_USE_NCCL
@@ -58,7 +58,7 @@ index 2f5df3be4..8b3989a57 100644
  // AllReduce via NCCL. F32 tensors are reduced as FP32 if they are small and as BF16 if they are large
  // (bandwidth-bound), then converted back to FP32. F16 and BF16 tensors are reduced in their own type.
  static bool ggml_backend_cuda_comm_allreduce_nccl(
-@@ -1453,10 +1464,9 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
+@@ -1571,10 +1582,9 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
          GGML_ASSERT(ggml_is_contiguously_allocated(tensors[i]));
      }
  
@@ -72,7 +72,7 @@ index 2f5df3be4..8b3989a57 100644
          for (size_t i = 0; i < n_backends; ++i) {
              if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                  ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
-@@ -1669,7 +1679,9 @@ static void ggml_backend_cuda_comm_init_split(ggml_backend_cuda_comm_context * r
+@@ -1787,7 +1797,9 @@ static void ggml_backend_cuda_comm_init_split(ggml_backend_cuda_comm_context * r
          return;
      }
      const char * s = getenv("GGML_CUDA_ALLREDUCE_SPLIT");

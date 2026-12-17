@@ -33,10 +33,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  5 files changed, 243 insertions(+), 5 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
-index 322b9e743..5d65e711f 100644
+index 88d3fd98d..21642f4a4 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
-@@ -1085,3 +1085,121 @@ vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t si
+@@ -1087,3 +1087,121 @@ vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t si
      return buf;
  }
  
@@ -351,10 +351,10 @@ index ef44102cf..3407adadb 100644
              ggml_vk_sync_buffers(ctx, c);
          }
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
-index fe0fbca96..b42ce3ce0 100644
+index 368267577..2873c2d18 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
-@@ -68,6 +68,9 @@ void ggml_vk_buffer_copy_n(const vk_buffer_copy_region * regions, size_t n);
+@@ -75,6 +75,9 @@ void ggml_vk_buffer_copy_n(const vk_buffer_copy_region * regions, size_t n);
  void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset, uint32_t c, size_t size);
  void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t size);
  vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t size);
@@ -365,10 +365,10 @@ index fe0fbca96..b42ce3ce0 100644
  // pipelines
  size_t vk_tensor_offset(const ggml_tensor * tensor);
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index 079bd71e6..5b93b5b6b 100644
+index 2c04a2797..9915a7459 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -761,6 +761,8 @@ struct vk_device_struct {
+@@ -775,6 +775,8 @@ struct vk_device_struct {
      uint64_t suballocation_block_size;
      uint64_t min_imported_host_pointer_alignment;
      bool external_memory_host {};
@@ -378,10 +378,10 @@ index 079bd71e6..5b93b5b6b 100644
      bool bf16;
      bool pipeline_robustness;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 2de9e39e0..e411e1caf 100644
+index 3fabcb72d..763e17f63 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -5095,6 +5095,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5327,6 +5327,10 @@ vk_device ggml_vk_get_device(size_t idx) {
                  device->memory_priority = true;
              } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
                  device->external_memory_host = true;
@@ -392,7 +392,7 @@ index 2de9e39e0..e411e1caf 100644
  #if defined(VK_EXT_shader_64bit_indexing)
              } else if (strcmp("VK_EXT_shader_64bit_indexing", properties.extensionName) == 0) {
                  device->shader_64b_indexing = true;
-@@ -5478,6 +5482,12 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5710,6 +5714,12 @@ vk_device ggml_vk_get_device(size_t idx) {
          if (device->external_memory_host) {
              device_extensions.push_back("VK_EXT_external_memory_host");
          }
@@ -405,7 +405,7 @@ index 2de9e39e0..e411e1caf 100644
  
  #if defined(VK_EXT_shader_64bit_indexing)
          VkPhysicalDeviceShader64BitIndexingFeaturesEXT shader_64bit_indexing_features {};
-@@ -18657,6 +18667,17 @@ ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_d
+@@ -19543,6 +19553,17 @@ ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_d
      return ret;
  }
  

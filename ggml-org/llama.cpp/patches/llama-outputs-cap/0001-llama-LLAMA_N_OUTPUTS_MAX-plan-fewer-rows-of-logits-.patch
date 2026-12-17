@@ -18,10 +18,10 @@ a message instead of the assert in output_reserve. Without the variable nothing 
  1 file changed, 20 insertions(+)
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index bed8b22cf..0f1f3c3a6 100644
+index b0d4b09ce..08c776f1b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -362,6 +362,20 @@ llama_context::llama_context(
+@@ -368,6 +368,20 @@ llama_context::llama_context(
      cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
  
      cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
@@ -42,7 +42,7 @@ index bed8b22cf..0f1f3c3a6 100644
      cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
              cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
  
-@@ -2301,6 +2315,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2184,6 +2198,12 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
          return -1;
      }
  

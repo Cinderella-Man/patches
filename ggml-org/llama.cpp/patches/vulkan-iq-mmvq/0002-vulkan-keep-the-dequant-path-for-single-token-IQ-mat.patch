@@ -15,10 +15,10 @@ Assisted-by: Claude Opus 5.5
  1 file changed, 8 insertions(+)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 35645a0cb..2de9e39e0 100644
+index fbe32ddcf..3fabcb72d 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -7952,6 +7952,14 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
+@@ -8446,6 +8446,14 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
          switch (src0_type) {
          case GGML_TYPE_Q8_0:
              return device->architecture == vk_device_architecture::AMD_GCN;

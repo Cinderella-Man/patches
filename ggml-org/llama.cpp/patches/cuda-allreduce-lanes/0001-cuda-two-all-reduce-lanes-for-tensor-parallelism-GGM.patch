@@ -34,10 +34,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 44 insertions(+), 5 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index efb2d9653..2f5df3be4 100644
+index dae89f566..703ce5299 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1377,15 +1377,18 @@ struct ggml_backend_cuda_comm_context {
+@@ -1495,15 +1495,18 @@ struct ggml_backend_cuda_comm_context {
      std::vector<ggml_backend_t> backends;
      std::vector<int>            dev_ids;
  
@@ -59,7 +59,7 @@ index efb2d9653..2f5df3be4 100644
      // Number of ranks in the communicator when each rank is a separate process. Zero unless
      // comm_init_rank created this context.
      int                         world_size = 0;
-@@ -1558,7 +1561,7 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
+@@ -1676,7 +1679,7 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
  }
  
  // ---------------------------------------------------------------------------
@@ -68,7 +68,7 @@ index efb2d9653..2f5df3be4 100644
  // comm_ctx->try_allreduce by the matching init step.  Per-call failure
  // returns false; the meta backend's generic implementation handles that call.
  // ---------------------------------------------------------------------------
-@@ -1575,6 +1578,17 @@ static bool ggml_backend_cuda_comm_try_allreduce_internal(
+@@ -1693,6 +1696,17 @@ static bool ggml_backend_cuda_comm_try_allreduce_internal(
      return ggml_backend_cuda_comm_allreduce_internal(comm_ctx, tensors);
  }
  
@@ -86,7 +86,7 @@ index efb2d9653..2f5df3be4 100644
  static bool ggml_backend_cuda_comm_try_allreduce_butterfly(
          ggml_backend_cuda_comm_context *, struct ggml_tensor **) {
      return false;
-@@ -1641,7 +1655,30 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
+@@ -1759,7 +1773,30 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
      ggml_backend_cuda_comm_init_internal(ret);
  }
  
@@ -118,7 +118,7 @@ index efb2d9653..2f5df3be4 100644
  // GGML_CUDA_ALLREDUCE (or the platform default) and lets the chain handle
  // any fallback.  Unrecognised env values warn and fall through to the
  // platform default.
-@@ -1673,6 +1710,8 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
+@@ -1791,6 +1828,8 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
              ggml_backend_cuda_comm_init_nccl(ret);
          } else if (env_str == "internal") {
              ggml_backend_cuda_comm_init_internal(ret);
