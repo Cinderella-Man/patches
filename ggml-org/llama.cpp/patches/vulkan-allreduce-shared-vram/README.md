@@ -113,6 +113,10 @@ GGML_VK_ALLREDUCE_P2P=1 build/bin/llama-server -m model.gguf -ngl 99 -sm tensor 
 `-dev` lists the faster card first; `build/bin/llama-bench --list-devices` shows the names on your machine. `-ts` sets
 each card's share: give the card with less memory less.
 
+For generation, also try `GGML_VK_ALLREDUCE_SPIN_US=2000` (llama.cpp's own setting, default 200: how long a thread
+waits actively for the other card before it sleeps). On the Arc B580 + Tesla P100 the 27B generated 18.9 tokens/s
+instead of 17.9 with it, prompts unchanged; it keeps one CPU thread busy while the model runs.
+
 ## Check it
 
 Expected in the log: `ggml_vulkan: all-reduce writes straight into peer VRAM (dma-buf P2P)`. `llama-server`,
