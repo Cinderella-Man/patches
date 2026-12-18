@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 13:50:23 +0100
-Subject: [PATCH 2/3] vulkan: P2P all-reduce: round the shared buffers up to 64
+Subject: [PATCH 2/4] vulkan: P2P all-reduce: round the shared buffers up to 64
  KiB
 
 NVIDIA's Vulkan driver imports a dma-buf from another vendor's GPU (amdgpu) only when its size is a multiple of

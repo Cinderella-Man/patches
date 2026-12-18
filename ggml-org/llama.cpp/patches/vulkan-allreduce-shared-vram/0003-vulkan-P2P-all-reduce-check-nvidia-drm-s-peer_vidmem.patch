@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 22:33:33 +0100
-Subject: [PATCH 3/3] vulkan: P2P all-reduce: check nvidia-drm's
+Subject: [PATCH 3/4] vulkan: P2P all-reduce: check nvidia-drm's
  peer_vidmem_dmabuf before turning it on
 
 NVIDIA's own nvidia-drm exports no video memory to other devices. With an AMD peer (Radeon RX 470 + RTX 3080, closed

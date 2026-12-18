@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:28:42 +0100
+Subject: [PATCH 4/4] vulkan: P2P all-reduce: read the partial across when only
+ one card imports the other's memory
+
+Some pairs import each other's dma-bufs one way only: NVIDIA's Vulkan
+driver takes no dma-buf exported by an Intel card (xe: "memory types
+0x381 / 0x0" on a Tesla P100 with an Arc B580), while the Intel card
+takes NVIDIA's. The P2P all-reduce then fell back to host memory for both
+directions. Now each direction picks its own way: push (the sender writes
+into the receiver's VRAM, as before) when the sender imported the
+receiver's buffer, otherwise pull (the sender writes its partial into its
+own slot of its own buffer, and the receiver reads it from there across
+PCIe). Host memory only when neither card can import the other's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp | 48 +++++++++++++++++++----
+ 1 file changed, 41 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+index 72312207a..a1b8fb400 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+@@ -113,6 +113,14 @@ static size_t ggml_vk_comm_p2p_offs(const ggml_backend_vk_comm_context * comm, u
+ // devices. Refused, it would turn the P2P all-reduce off for the whole run. Rounding up costs at most 64 KiB a device.
+ static constexpr size_t ggml_vk_comm_p2p_size_align = 64 * 1024;
+ 
++// How device i's partial reaches device j. Push: i imported j's receive buffer and writes into j's VRAM. Pull: j
++// imported i's buffer instead, so i writes its partial into its own VRAM (its own slot there, which nobody pushes to)
++// and j reads it from there. Some pairs import one way only: NVIDIA's Vulkan driver takes no dma-buf from an Intel
++// card (xe), while the Intel card takes NVIDIA's (Arc B580 + Tesla P100: "memory types 0x381 / 0x0").
++static bool ggml_vk_comm_p2p_push(const ggml_backend_vk_comm_context * comm, size_t i, size_t j) {
++    return comm->devs[j].recv_buf[i] != nullptr;
++}
++
+ static bool ggml_vk_comm_p2p_alloc(ggml_backend_vk_comm_context * comm, size_t cap) {
+     const size_t n    = comm->devs.size();
+     const size_t size = GGML_PAD(2 * n * cap, ggml_vk_comm_p2p_size_align);
+@@ -122,7 +130,7 @@ static bool ggml_vk_comm_p2p_alloc(ggml_backend_vk_comm_context * comm, size_t c
+         int fd = -1;
+         vk_buffer own = ggml_vk_create_buffer_dmabuf_export(d.ctx->device, size, &fd);
+         if (!own) {
+-            return false;
++            continue;  // nobody pushes to j or pulls from it; checked below
+         }
+         d.recv_buf[j] = ggml_backend_vk_wrap_buffer(ggml_backend_get_device(d.backend), own);
+         for (size_t i = 0; i < n; i++) {
+@@ -135,14 +143,28 @@ static bool ggml_vk_comm_p2p_alloc(ggml_backend_vk_comm_context * comm, size_t c
+                 if (dfd >= 0) {
+                     close(dfd);
+                 }
+-                close(fd);
+-                return false;
++                continue;  // i cannot see j's VRAM: j's partials reach i by pull if j sees i's
+             }
+             d.recv_buf[i] = ggml_backend_vk_wrap_buffer(ggml_backend_get_device(comm->devs[i].backend), imp);
+         }
+         close(fd);
+     }
+-    GGML_LOG_INFO("ggml_vulkan: P2P all-reduce: %zu MiB receive buffer in each device's VRAM\n", size >> 20);
++    bool one_sided = false;
++    for (size_t i = 0; i < n; i++) {
++        for (size_t j = 0; j < n; j++) {
++            if (i == j || ggml_vk_comm_p2p_push(comm, i, j)) {
++                continue;
++            }
++            if (comm->devs[i].recv_buf[i] == nullptr || comm->devs[i].recv_buf[j] == nullptr) {
++                return false;  // neither way between i and j
++            }
++            one_sided = true;
++            GGML_LOG_INFO("ggml_vulkan: P2P all-reduce: device %zu cannot import device %zu's VRAM, so %zu reads %zu's partials from %zu's VRAM\n",
++                i, j, j, i, i);
++        }
++    }
++    GGML_LOG_INFO("ggml_vulkan: P2P all-reduce: %zu MiB receive buffer in each device's VRAM%s\n", size >> 20,
++        one_sided ? " (one-way imports: some partials are read across instead of written across)" : "");
+     return true;
+ }
+ 
+@@ -588,12 +610,22 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
+         vk_context c = ggml_vk_get_compute_ctx(ctx);
+         ggml_vk_sync_buffers(ctx, c);
+         if (comm->p2p) {
+-            // write the partial straight into each peer's receive buffer (the peer's VRAM, imported here)
++            // write the partial straight into each peer's receive buffer (the peer's VRAM, imported here), or, for a
++            // peer that reads it across (pull), once into this device's own slot of its own buffer
++            bool own_slot_written = false;
+             for (size_t j = 0; j < n; j++) {
+                 if (j == i) {
+                     continue;
+                 }
+-                ggml_backend_buffer_t rb    = comm->devs[j].recv_buf[i];
++                ggml_backend_buffer_t rb;
++                if (ggml_vk_comm_p2p_push(comm, i, j)) {
++                    rb = comm->devs[j].recv_buf[i];
++                } else if (!own_slot_written) {
++                    rb = comm->devs[i].recv_buf[i];
++                    own_slot_written = true;
++                } else {
++                    continue;
++                }
+                 vk_buffer &           rbuf  = ((ggml_backend_vk_buffer_context *) rb->context)->dev_buffer;
+                 const size_t          roffs = ggml_vk_comm_p2p_offs(comm, round, i);
+                 if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+@@ -634,7 +666,9 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
+                 continue;
+             }
+             if (comm->p2p) {
+-                ggml_vk_comm_set_slot(comm->slot, tensors[i], wire, comm->devs[i].recv_buf[i], ggml_vk_comm_p2p_offs(comm, round, j));
++                // pushed: j's partial is in this device's own buffer; pulled: read it from j's VRAM (imported here)
++                ggml_backend_buffer_t rb = ggml_vk_comm_p2p_push(comm, j, i) ? comm->devs[i].recv_buf[i] : comm->devs[j].recv_buf[i];
++                ggml_vk_comm_set_slot(comm->slot, tensors[i], wire, rb, ggml_vk_comm_p2p_offs(comm, round, j));
+             } else {
+                 ggml_vk_comm_set_slot(comm->slot, tensors[i], wire, comm->devs[j].host_buf[i], slot_offs);
+             }

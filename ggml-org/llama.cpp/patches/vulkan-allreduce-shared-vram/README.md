@@ -5,13 +5,15 @@ going through system RAM. On an RTX 3080 + Radeon RX 6800 XT, against llama.cpp 
 generation 2-4 %. On a Tesla V100 + RTX 3090, prompts 18 % faster.
 
 **For:** two or more cards in one model with `-sm tensor` on Vulkan, which CUDA cannot pair: different generations,
-or an NVIDIA card with an AMD card.
+an NVIDIA card with an AMD card, or an NVIDIA card with an Intel Arc card (Arc B580 + Tesla P100: prompts 2.7 times
+faster than through system RAM).
 
 **Needs:** the cards must be able to read each other's video memory. On NVIDIA that takes VRAMShare's `nvidia-drm`
 option, and with an AMD card its `amdgpu_nv_peer` module:
 [VRAMShare](https://github.com/Cinderella-Man/vramshare) has the steps. Check:
 `cat /sys/module/nvidia_drm/parameters/peer_vidmem_dmabuf` prints `Y`. Without it the patch says so and adds up
-through system RAM as usual.
+through system RAM as usual. With an Intel Arc card, VRAMShare's `xe_nv_peer` lets the NVIDIA card use the Arc
+card's memory; without it the patch works one way (below).
 
 ## Measured
 
@@ -39,6 +41,24 @@ this patch 1,593-1,632 / 48.1-48.2.
 
 Perplexity of the 27B (4 chunks of 512 tokens, `-b 512`): 5.7450 through the shared memory, 5.7450 through llama.cpp's
 own path.
+
+### Arc B580 + Tesla P100
+
+Arc B580 12 GB + Tesla P100 16 GB (PCIe 3.0 x8 each, an AMD Ryzen 5 5500; NVIDIA's driver 580 with VRAMShare's
+`nvidia-drm` option), llama.cpp `e0c489147` with this patch and [vulkan-gp100-no-intdot](../vulkan-gp100-no-intdot)
+(without it, `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1`). Qwen3.8-27B Q4_K_S (14.5 GiB, more than either card holds),
+`-sm tensor`, `llama-bench -p 512,2048 -n 128 -b 2048 -ub 2048 -r 5`, tokens/s:
+
+| | prompt (512) | prompt (2,048) | generation |
+|---|---|---|---|
+| through system RAM (this patch, switch off) | 74.7 | 76.0 | 18.1 |
+| this patch, one way (the Arc card writes into the P100; the P100's results are read from the P100's memory) | 200.1 | 205.8 | 18.0 |
+| **this patch, both ways** (VRAMShare's `xe_nv_peer` loaded) | **207.3** | **215.2** | 18.0 |
+
+`llama-server`, q8_0 context cache, a 3,704-token chat prompt with a 200-token answer: 77 tokens/s reading and 60 s
+in all through system RAM; **188 tokens/s and 32 s** with this patch, both ways (184 and 33 s one way). The answers
+were word for word the same in all three; perplexity (4 x 512) 3.5528 in all three. For comparison, the Tesla P100
+alone (the rest of the model in system RAM) took 60 s, and generates 14.3 tokens/s.
 
 ### Earlier measurements (llama.cpp before 2026-12-10)
 
@@ -98,8 +118,10 @@ Expected in the log: `ggml_vulkan: all-reduce writes straight into peer VRAM (dm
 - `P2P all-reduce needs nvidia-drm with peer_vidmem_dmabuf=1 (VRAMShare), using host memory`: VRAMShare's
   `nvidia-drm` is not loaded (a reboot brings NVIDIA's own back unless VRAMShare's boot install is in place).
 - `P2P all-reduce buffers failed, using host memory` (NVIDIA cards only), `P2P all-reduce buffers failed, using
-  generic all-reduce` (with an AMD card) or `peer dma-buf not importable`: the cards cannot read each other's memory
-  yet; check the driver steps.
+  generic all-reduce` (with an AMD card): the cards cannot read each other's memory yet; check the driver steps.
+- `peer dma-buf not importable`, then `device 1 cannot import device 0's VRAM, so 0 reads 1's partials from 1's VRAM`
+  and `(one-way imports ...)`: one card cannot use the other's memory (an NVIDIA card beside an Intel Arc card without
+  `xe_nv_peer`). The patch then works one way: still card to card, a few percent slower than both ways.
 
 `GGML_VK_ALLREDUCE_P2P=force` skips the `nvidia-drm` check (for a driver that shares video memory some other way).
 Without VRAMShare's `nvidia-drm`, an AMD card then stops at the first token: `radv/amdgpu: Not enough memory for
@@ -107,7 +129,7 @@ command submission.`, then `device lost on Vulkan0`.
 
 ## Limits
 
-- Three pairs tested. On the RX 6800 XT pair the gain is mostly prompts (+14-22 %); generation gains 2-4 %. On the
+- Four pairs tested. On the RX 6800 XT pair the gain is mostly prompts (+14-22 %); generation gains 2-4 %. On the
   RX 470 pair prompts gained nothing or lost a little.
 - `llama-perplexity` at its default 2,048-token batches lost the AMD card on the RTX 3080 + RX 6800 XT (`nvidia-drm`
   logs `Failed to map NvKmsKapiMemory`, then `radv/amdgpu: Not enough memory for command submission.` and `device
@@ -119,5 +141,6 @@ command submission.`, then `device lost on Vulkan0`.
 
 Each card's receive buffer lives in its own video memory, is shared as a dma-buf, and the other cards write straight
 into it. The buffers are rounded up to 64 KiB, the size NVIDIA's driver needs to import memory from an AMD card. When an
-NVIDIA card takes part, it first checks that VRAMShare's `nvidia-drm` option is on. Three commits; builds on
-llama.cpp's Vulkan all-reduce.
+NVIDIA card takes part, it first checks that VRAMShare's `nvidia-drm` option is on. When one card can import the
+other's buffer and not the other way round, that direction is read instead of written: the sender leaves its result
+in its own buffer and the receiver reads it from there. Four commits; builds on llama.cpp's Vulkan all-reduce.
