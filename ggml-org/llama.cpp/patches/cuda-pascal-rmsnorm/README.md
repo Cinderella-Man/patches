@@ -9,6 +9,10 @@ norm llama.cpp fuses with the next matrix multiplication's 8-bit rows (Qwen3.5 /
 
 **Needs:** nothing else.
 
+**Upstream:** the same abort on a GTX 10 card (sm_61) is [llama.cpp issue #34949](https://github.com/ggml-org/llama.cpp/issues/34949),
+and [PR #34667](https://github.com/ggml-org/llama.cpp/pull/34667) (approved, open on 2026-12-18) adds
+`__launch_bounds__(block_size, 1)` to every kernel in `norm.cu`, this one included. This folder goes when it merges.
+
 ## Measured
 
 A Tesla P100 16 GB (CUDA 12.4, built for sm_60), Qwen3.8-27B Q4_K_S, `llama-bench -p 512,2048 -n 128 -r 5`, the rest of
@@ -35,3 +39,15 @@ The variant of `rms_norm_f32` that also writes 8-bit (q8_1) rows for the next ma
 threads a block, and compiled for sm_60 it took 72 registers a thread: 73,728, more than a block may use, so every
 launch failed. `__launch_bounds__(block_size)` on the kernel tells the compiler the block size, and it fits the
 kernel in 64 registers (`cuobjdump --dump-resource-usage`: 72 -> 64; its bfloat16 twin 72 -> 63). One line.
+
+The most registers any 1,024-thread instance of `rms_norm_f32` takes, `norm.cu` built per architecture with CUDA 12.4
+(76 instances each):
+
+| | sm_60 | sm_61 | sm_70 | sm_75 | sm_86 | sm_89 |
+|---|---|---|---|---|---|---|
+| without the bound | **72** | **72** | **70** (the bfloat16 one) | 64 | 62 | 62 |
+| with it | 64 | 64 | 64 | 64 | 64 | 64 |
+
+Above 64 a 1,024-thread launch fails. On sm_70 only the bfloat16-input variant is over, which ordinary models do not
+use. From sm_75 on nothing failed before; the machine code there changes too (the compiler gets the block size), not
+measured for speed.
