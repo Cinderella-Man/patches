@@ -25,6 +25,9 @@ generates 19 % slower. With the patch only the P100 leaves it.
 
 For comparison, the same P100 on CUDA: 693 / 42.2. On Vulkan with this patch it generates faster than on CUDA.
 
+Checked again on llama.cpp `e1c548b6b` with every patch of this repository: the P100 listed with `int dot: 0`,
+480.9 / 51.2; the Arc B580 `int dot: 1`, 2,180 / 69.2.
+
 A 27B model (Qwen3.8-27B Q4_K_S) split by tensors across the Arc B580 and the Tesla P100 (`-sm tensor`) answered a
 3,700-token chat word for word the same with the patch as with the setting.
 

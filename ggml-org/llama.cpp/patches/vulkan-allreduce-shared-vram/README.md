@@ -60,6 +60,9 @@ in all through system RAM; **188 tokens/s and 32 s** with this patch, both ways 
 were word for word the same in all three; perplexity (4 x 512) 3.5528 in all three. For comparison, the Tesla P100
 alone (the rest of the model in system RAM) took 60 s, and generates 14.3 tokens/s.
 
+Checked again on llama.cpp `e1c548b6b` with every patch of this repository, `-ts 3/2`: one way 200.6 / 199.9 / 18.6,
+both ways 208.9 / 208.7 / 18.6; perplexity 3.5427 through system RAM, one way and both ways.
+
 ### Earlier measurements (llama.cpp before 2026-12-10)
 
 Tesla V100 (PCIe 3.0 x4) + RTX 3090 (PCIe 4.0 x16), driver 580.178.04, Qwen3.8-27B Q8_0, `-sm tensor`:
