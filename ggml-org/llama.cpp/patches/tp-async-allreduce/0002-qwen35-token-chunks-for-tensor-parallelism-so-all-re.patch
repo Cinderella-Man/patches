@@ -47,10 +47,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 79 insertions(+), 4 deletions(-)
 
 diff --git a/src/models/models.h b/src/models/models.h
-index 5136469dc..f7f14d5cb 100644
+index 39a2c11ad..b103d1c6e 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -3006,12 +3006,14 @@ struct llama_model_qwen35 : public llama_model_base {
+@@ -3023,12 +3023,14 @@ struct llama_model_qwen35 : public llama_model_base {
                      ggml_tensor * cur,
                      ggml_tensor * inp_pos,
                      ggml_tensor * inp_out_ids,

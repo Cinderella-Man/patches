@@ -16,26 +16,24 @@ existing list of devices whose integer dot product is not used.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- ggml/src/ggml-vulkan/ggml-vulkan.cpp | 9 ++++++++-
- 1 file changed, 8 insertions(+), 1 deletion(-)
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index a8de20048..610754086 100644
+index a8de20048..3ee33d93b 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -5217,7 +5217,14 @@ static void ggml_vk_device_start_keepalive(vk_device& device);
+@@ -5217,6 +5217,13 @@ static void ggml_vk_device_start_keepalive(vk_device& device);
  // https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17155
  // TODO: remove once that is fixed in Mesa
  static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_id) {
--    return driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6;
-+    if (driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6) {
-+        return true;
-+    }
 +    // NVIDIA GP100 (Tesla P100, Quadro GP100; sm_60) has no packed 8-bit dot product instruction (dp4a came with
 +    // sm_61), but NVIDIA's driver reports it as accelerated, so the integer-dot shaders run emulated: Qwen3-8B Q4_K_M on
 +    // a Tesla P100, prompt processing 40 t/s with them and 504 without (generation 48 and 50).
 +    const bool nvidia = driver_id == vk::DriverId::eNvidiaProprietary || driver_id == vk::DriverId::eMesaNvk;
-+    return nvidia && (device_id == 0x15f0 || device_id == 0x15f7 || device_id == 0x15f8 || device_id == 0x15f9);
++    if (nvidia && (device_id == 0x15f0 || device_id == 0x15f7 || device_id == 0x15f8 || device_id == 0x15f9)) {
++        return true;
++    }
+     return driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6;
  }
  
- // Registered when the first device is built and again after every pipeline compile (ggml_vk_register_exit_release),
