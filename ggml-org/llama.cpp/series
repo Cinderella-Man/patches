@@ -3,6 +3,7 @@ vulkan-iq-mmvq
 vulkan-allreduce-shared-vram
 vulkan-early-exit
 vulkan-gp100-no-intdot
+cuda-pascal-rmsnorm
 cuda-allreduce-lanes
 tp-async-allreduce
 tp-split-warning

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 01:53:23 +0100
+Subject: [PATCH] CUDA: launch bounds on rms_norm_f32, so the 1024-thread
+ variants launch on sm_60 (Tesla P100)
+
+The variant of the fused RMS norm that writes q8_1 rows (block_size 1024) compiles to 72 registers a thread for
+sm_60: 72 x 1024 is more than a block may use, so every launch fails with "too many resources requested for launch"
+(a Tesla P100 with Qwen3.8-27B; GGML_CUDA_DISABLE_FUSION=1 was the only way to run it). __launch_bounds__(block_size)
+makes the compiler fit the block.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/norm.cu | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index b1f136cfb..eaf397524 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -138,8 +138,10 @@ struct rms_norm_convert_dst {
+ 
+ // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
+ // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
++// __launch_bounds__: the q8_1-writing variant took 72 registers on sm_60, too many for 1024 threads a block
++// ("too many resources requested for launch" on a Tesla P100); the bound keeps it at 64 or fewer there.
+ template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void>
+-static __global__ void rms_norm_f32(const T *     x,
++static __global__ void __launch_bounds__(block_size) rms_norm_f32(const T *     x,
+                                     T *           dst,
+                                     const int     ncols,
+                                     const int     nchannels,

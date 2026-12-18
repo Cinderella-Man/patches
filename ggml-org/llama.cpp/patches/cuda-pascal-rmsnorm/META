@@ -1,0 +1,5 @@
+summary="CUDA on a Tesla P100: Qwen3.5 / 3.8 models run (the fused RMS norm asked for more registers than Pascal has at 1,024 threads)"
+backend="cuda"
+status="experimental"
+depends=""
+switches=""
