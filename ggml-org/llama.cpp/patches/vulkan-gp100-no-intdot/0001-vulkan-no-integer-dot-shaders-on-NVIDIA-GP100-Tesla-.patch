@@ -20,10 +20,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 7 insertions(+)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index a8de20048..3ee33d93b 100644
+index 0f3c1c95e..8185cad68 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -5217,6 +5217,13 @@ static void ggml_vk_device_start_keepalive(vk_device& device);
+@@ -5419,6 +5419,13 @@ static void ggml_vk_device_start_keepalive(vk_device& device);
  // https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17155
  // TODO: remove once that is fixed in Mesa
  static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_id) {

@@ -374,7 +374,7 @@ index 000000000..e25b1188e
 +// streams[i]: device i's stream. Enqueues only; returns false if the call cannot be taken (size, allocation).
 +bool ggml_cuda_ar_q8_allreduce(ggml_cuda_ar_q8 * ar, float ** data, int64_t ne, cudaStream_t * streams);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 102d7e7fc..b7f9a2887 100644
+index 7c91a02a2..9dab259dc 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -3,6 +3,7 @@

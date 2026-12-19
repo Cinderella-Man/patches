@@ -44,10 +44,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 47 insertions(+)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 763e17f63..a8de20048 100644
+index 9e442a975..0f3c1c95e 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -647,6 +647,16 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
+@@ -659,6 +659,16 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
      ggml_vk_buffer_write(device->iq_grid_buf, 0, grids.get(), sizeof(vk_iq_grids));
  }
  
@@ -64,7 +64,7 @@ index 763e17f63..a8de20048 100644
  static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipeline, size_t spv_size, const void* spv_data, const std::string entrypoint,
                                           uint32_t parameter_count, std::array<uint32_t, 3> wg_denoms, std::vector<uint32_t> specialization_constants,
                                           bool disable_robustness, bool require_full_subgroups, uint32_t required_subgroup_size) {
-@@ -856,6 +866,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
+@@ -868,6 +878,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
          std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
          throw;
      }
@@ -72,7 +72,7 @@ index 763e17f63..a8de20048 100644
  
      if (vk_instance.debug_utils_support) {
          vk::DebugUtilsObjectNameInfoEXT duoni;
-@@ -5209,6 +5220,37 @@ static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_i
+@@ -5411,6 +5422,37 @@ static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_i
      return driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6;
  }
  
@@ -110,7 +110,7 @@ index 763e17f63..a8de20048 100644
  vk_device ggml_vk_get_device(size_t idx) {
      VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
  
-@@ -6322,6 +6364,11 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -6531,6 +6573,11 @@ vk_device ggml_vk_get_device(size_t idx) {
          // publish the device only when it is fully built
          vk_instance.devices[idx] = device;
  

@@ -367,7 +367,7 @@ index d7b9a77c6..64e57082b 100644
      ggml_free(sched->ctx);
      ggml_hash_set_free(&sched->hash_set);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 9420d4d27..36d38befe 100644
+index 61ee852d2..15cf3bc42 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -93,6 +93,13 @@
@@ -384,7 +384,7 @@ index 9420d4d27..36d38befe 100644
  
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  #include "ggml-backend-dl.h"
-@@ -4515,8 +4522,209 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4519,8 +4526,209 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -595,10 +595,10 @@ index 9420d4d27..36d38befe 100644
          return (void *)ggml_backend_cuda_comm_init;
      }
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index 9915a7459..652fa0ef3 100644
+index 821c0d6fb..d3e6b0698 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -1499,6 +1499,7 @@ struct ggml_backend_vk_buffer_context {
+@@ -1626,6 +1626,7 @@ struct ggml_backend_vk_buffer_context {
      vk_device_ref device;
      vk_buffer dev_buffer;
      std::string name;
@@ -607,7 +607,7 @@ index 9915a7459..652fa0ef3 100644
      ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
          device(device),
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 3ee33d93b..27922aead 100644
+index 8185cad68..6de9d1574 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -1,6 +1,9 @@
@@ -620,7 +620,7 @@ index 3ee33d93b..27922aead 100644
  
  #define GGML_COMMON_DECL_CPP
  #define GGML_COMMON_IMPL_CPP
-@@ -16081,9 +16084,26 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+@@ -16907,9 +16910,26 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
      VK_LOG_MEMORY("ggml_backend_vk_buffer_free_buffer()");
      ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
      ggml_vk_destroy_buffer(ctx->dev_buffer);
@@ -647,7 +647,7 @@ index 3ee33d93b..27922aead 100644
  void * ggml_backend_vk_buffer_get_base(ggml_backend_buffer_t buffer) {
      return vk_ptr_base;
  
-@@ -16253,13 +16273,30 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
+@@ -17079,13 +17099,30 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
      ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
  
      vk_buffer dev_buffer = nullptr;
@@ -682,7 +682,7 @@ index 3ee33d93b..27922aead 100644
  
      return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
  }
-@@ -19708,6 +19745,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+@@ -20807,6 +20844,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
          return (void *) ggml_backend_vk_comm_allreduce_tensor;
      }
  #endif
