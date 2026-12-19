@@ -20,7 +20,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 41 insertions(+), 7 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
-index 72312207a..a1b8fb400 100644
+index b723af2fc..40716676c 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
 @@ -113,6 +113,14 @@ static size_t ggml_vk_comm_p2p_offs(const ggml_backend_vk_comm_context * comm, u
@@ -79,7 +79,7 @@ index 72312207a..a1b8fb400 100644
      return true;
  }
  
-@@ -588,12 +610,22 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
+@@ -627,12 +649,22 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
          vk_context c = ggml_vk_get_compute_ctx(ctx);
          ggml_vk_sync_buffers(ctx, c);
          if (comm->p2p) {
@@ -104,7 +104,7 @@ index 72312207a..a1b8fb400 100644
                  vk_buffer &           rbuf  = ((ggml_backend_vk_buffer_context *) rb->context)->dev_buffer;
                  const size_t          roffs = ggml_vk_comm_p2p_offs(comm, round, i);
                  if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
-@@ -634,7 +666,9 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
+@@ -673,7 +705,9 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
                  continue;
              }
              if (comm->p2p) {

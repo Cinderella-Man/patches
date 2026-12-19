@@ -17,7 +17,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 30 insertions(+), 3 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
-index db2c7208f..72312207a 100644
+index b1b6c5613..b723af2fc 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
 @@ -1,5 +1,8 @@
@@ -29,7 +29,7 @@ index db2c7208f..72312207a 100644
  #if !defined(_WIN32)
  #include <unistd.h>
  #if defined(__linux__)
-@@ -421,6 +424,23 @@ static void ggml_vk_comm_bridge_wait(ggml_backend_vk_comm_context * comm, size_t
+@@ -457,6 +460,23 @@ static void ggml_vk_comm_bridge_wait(ggml_backend_vk_comm_context * comm, size_t
      ggml_vk_comm_barrier_from_host(c);
  }
  
@@ -53,7 +53,7 @@ index db2c7208f..72312207a 100644
  void ggml_backend_vk_comm_free(void * comm_ctx) {
      ggml_backend_vk_comm_context * comm = static_cast<ggml_backend_vk_comm_context *>(comm_ctx);
      // pending reductions need the thread
-@@ -484,10 +504,17 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
+@@ -520,10 +540,17 @@ void * ggml_backend_vk_comm_init(ggml_backend_t * backends, size_t n_backends) {
          }
      }
  

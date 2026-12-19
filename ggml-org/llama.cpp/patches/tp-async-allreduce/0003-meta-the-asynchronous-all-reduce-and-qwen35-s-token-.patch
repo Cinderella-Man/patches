@@ -47,10 +47,10 @@ index b7687247f..770466964 100644
          }
      }
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index 5d3fc03ec..dd3e8cb8c 100644
+index 377f9a5d3..b208f3fd1 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
-@@ -171,11 +171,12 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+@@ -183,11 +183,12 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
      // Tensor parallelism: each layer's output projection and FFN in token chunks, ordered so that chunk c+1 does not
@@ -68,7 +68,7 @@ index 5d3fc03ec..dd3e8cb8c 100644
      int n_chunks = 1;
      if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
          const char * e_k     = getenv("LLAMA_TP_CHUNKS");
-@@ -187,8 +188,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+@@ -199,8 +200,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
              if (k > 1 && n_tokens >= (int64_t) k * min_rows) {
                  n_chunks = k;
              }
