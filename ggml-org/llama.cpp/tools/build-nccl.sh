@@ -44,7 +44,9 @@ cd /src
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
   -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON -DGGML_CUDA=ON -DGGML_CUDA_NCCL=ON \
   -DLLAMA_BUILD_TESTS=OFF ${ARCHS:+-DCMAKE_CUDA_ARCHITECTURES=$ARCHS} ${CCCL:+-DGGML_CUDA_CCCL_VERSION=$CCCL} | tee /tmp/cmake.log
-grep -q 'Found NCCL' /tmp/cmake.log || { echo "NCCL not found: not building without it" >&2; exit 1; }
+# CMake prints "Found NCCL" at the first configure only; in a build folder kept from an earlier run the build rules
+# say it: CMake adds GGML_USE_NCCL only when it found NCCL this time
+grep -q -- '-DGGML_USE_NCCL' build/build.ninja || { echo "NCCL not found: not building without it" >&2; exit 1; }
 cmake --build build -j "$(nproc)"
 GENS=${ARCHS:-the default set of llama.cpp}
 major=$(nvcc --version | sed -n 's/.*release \([0-9]*\)\..*/\1/p')
