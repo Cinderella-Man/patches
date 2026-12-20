@@ -53,8 +53,8 @@ If llama.cpp instead prints `NCCL not compiled in`, the build you started is not
 
 ## Faster still
 
-- Cards that CUDA will not pair (GeForce cards on NVIDIA's stock driver, two generations, a Tesla V100 beside a
-  GeForce) exchange through system RAM (`via SHM`). [VRAMShare's CUDA layer](https://github.com/Cinderella-Man/vramshare/blob/main/docs/cuda-layer.md)
+- GeForce cards on NVIDIA's stock driver, two generations of cards (a Tesla V100 beside a GeForce, for example) and
+  any two cards in a PC with an Intel Core CPU exchange through system RAM (`via SHM`). [VRAMShare's CUDA layer](https://github.com/Cinderella-Man/vramshare/blob/main/docs/cuda-layer.md)
   lets NCCL go card to card instead (`via P2P/CUMEM`): on the RTX 3060 + GTX 1070 Ti, prompts 427 tokens per second,
   generation 23.4.
 - GeForce cards that can get CUDA P2P with the
