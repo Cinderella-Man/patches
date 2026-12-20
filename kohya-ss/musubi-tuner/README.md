@@ -20,8 +20,8 @@ with a second NVIDIA card or an AMD Radeon card.
 - An AMD card holding a model: VRAMShare's AMD module and park tool
   ([docs/amd.md](https://github.com/Cinderella-Man/vramshare/blob/main/docs/amd.md#park-a-models-weights-on-the-amd-card)).
 - Two NVIDIA cards work with any driver. They are fast when they can copy straight from card to card: with CUDA P2P,
-  or with [VRAMShare's CUDA layer](https://github.com/Cinderella-Man/vramshare/blob/main/docs/cuda-layer.md) for cards
-  CUDA will not pair.
+  or with [VRAMShare's CUDA layer](https://github.com/Cinderella-Man/vramshare/blob/main/docs/cuda-layer.md) for two
+  generations of cards, GeForce cards on NVIDIA's stock driver, and any two cards in a PC with an Intel Core CPU.
 
 **Tested on:** musubi-tuner `f8a1b03` ([BASE](BASE)), its newest commit on `main` on 2026-12-12.
 
